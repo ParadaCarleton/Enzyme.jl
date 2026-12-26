@@ -204,6 +204,33 @@ function modern_write_barriers!(mod::LLVM.Module)
     end
     return
 end
+
+"""
+    guard_write_barriers!(mod)
+
+Substitute the parent for each null child operand before Julia lowers write barriers.
+Enzyme can cache a null reference beside the selector of an inline union return.
+The substitution lets the collector read a valid object header when it checks the barrier.
+"""
+function guard_write_barriers!(mod::LLVM.Module)::Nothing
+    haskey(mod.functions, WRITE_BARRIER) || return
+    wb = mod.functions[WRITE_BARRIER]
+    LLVM.@dispose builder = LLVM.IRBuilder() begin
+        for use in wb.uses
+            barrier = use.user
+            isa(barrier, LLVM.CallInst) && barrier.called_operand == wb || continue
+            position!(builder, LLVM.before(barrier))
+            arguments = barrier.arguments
+            parent = arguments[1]
+            for index in 2:length(arguments)
+                child = arguments[index]
+                missing_child = icmp!(builder, LLVM.API.LLVMIntEQ, child, LLVM.null(child.value_type))
+                arguments[index] = select!(builder, missing_child, parent, child)
+            end
+        end
+    end
+    return
+end
 declare_apply_generic!(mod::LLVM.Module) =
     get_function!(mod, "ijl_apply_generic") do
     T_jlvalue = LLVM.StructType(LLVMType[])
