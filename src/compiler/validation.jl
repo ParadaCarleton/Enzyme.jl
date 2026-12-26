@@ -954,7 +954,7 @@ is inlined and discarded just as a lone import was.
 """
 function import_cached_autodiff!(mod::LLVM.Module, ptr::Ptr{Cvoid}, FT::LLVM.FunctionType)
     enzyme_ctx = enzyme_context()
-    cached = autodiff_cache[ptr]
+    cached = cached_thunk(ptr)::CachedThunk
     # Add the address of the thunk to the name of the entry. Two thunks can have the same
     # entry name: each thunk has its own JITDylib, and Julia's codegen gives names that are
     # unique only in one module (JuliaLang/julia#60031).
@@ -1490,7 +1490,7 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
             ptr_val = convert(Int, ptr_arg)
             ptr = Ptr{Cvoid}(ptr_val)
 
-            if haskey(autodiff_cache, ptr)
+            if cached_thunk(ptr) !== nothing
                 replaceWith = import_cached_autodiff!(
                     mod,
                     ptr,

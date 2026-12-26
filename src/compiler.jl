@@ -8606,30 +8606,46 @@ function _compile_and_link(@nospecialize(job::CompilerJob))::CompileResult
     obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost, activity_deps)
     # the JIT compiled a copy of the module (or, with the InlineABI, its IR)
     LLVM.dispose(mod)
-    if obj.adjoint isa Ptr{Nothing}
-        autodiff_cache[obj.adjoint] = CachedThunk(adjoint_name, prepost, value_table)
-    end
-    if obj.primal isa Ptr{Nothing} && primal_name isa String
-        autodiff_cache[obj.primal] = CachedThunk(primal_name, prepost, value_table)
+    @lock cache_lock begin
+        if obj.adjoint isa Ptr{Nothing}
+            autodiff_cache[obj.adjoint] = CachedThunk(adjoint_name, prepost, value_table)
+        end
+        if obj.primal isa Ptr{Nothing} && primal_name isa String
+            autodiff_cache[obj.primal] = CachedThunk(primal_name, prepost, value_table)
+        end
     end
     return obj
 end
 
+# Guards `cache`, `autodiff_cache` and `job_locks`. Take it to read or write a table, and
+# never keep it during a compilation.
 const cache_lock = ReentrantLock()
+
+# The lock of each job in compilation. A thread that needs a thunk waits for the thread that
+# compiles it, and threads that need different thunks compile at the same time.
+const job_locks = Dict{UInt, ReentrantLock}()
+
+# The thunk whose code is at `ptr`, or `nothing`.
+cached_thunk(ptr::Ptr{Cvoid}) = @lock cache_lock get(autodiff_cache, ptr, nothing)
+
 @inline function cached_compilation(@nospecialize(job::CompilerJob))::CompileResult
     key = hash(job)
 
-    # NOTE: no use of lock(::Function)/@lock/get! to keep stack traces clean
-    lock(cache_lock)
+    # NOTE: no use of lock(::Function)/get! to keep stack traces clean
+    obj = @lock cache_lock get(cache, key, nothing)
+    obj === nothing || return obj
+    job_lock = @lock cache_lock get!(ReentrantLock, job_locks, key)
+    lock(job_lock)
     return try
-        obj = get(cache, key, nothing)
+        # Another thread can have compiled the job while this one waited.
+        obj = @lock cache_lock get(cache, key, nothing)
         if obj === nothing
             obj = invoke_compiler_world(_compile_and_link, job)::CompileResult
-            cache[key] = obj
+            @lock cache_lock cache[key] = obj
         end
         obj
     finally
-        unlock(cache_lock)
+        unlock(job_lock)
     end
 end
 
@@ -8657,10 +8673,13 @@ session and so never reach an image.
 function clear_caches!()
     # Thunks, held as the addresses the JIT gave them, and the objects rooted because those
     # addresses were written into their code.
-    empty!(cache)
-    empty!(autodiff_cache)
+    @lock cache_lock begin
+        empty!(cache)
+        empty!(autodiff_cache)
+        empty!(job_locks)
+    end
     empty!(Enzyme.tape_cache)
-    empty!(Enzyme.captured_constants)
+    @lock Enzyme.captured_constants_lock empty!(Enzyme.captured_constants)
 
     # Which rules apply, with the worlds of this session the answers hold in.
     clear_rule_caches!()
@@ -8670,9 +8689,14 @@ function clear_caches!()
     # Activity results, with the worlds of this session they hold in.
     @lock ActivityCacheLock empty!(ActivityCache)
 
+    # The target machines, which are pointers to objects of this session.
+    JIT.dispose_tms!()
+
     # The library handles `ejlstr$` and `ejlptr$` symbols were resolved through.
-    empty!(JIT.hnd_string_map)
-    empty!(JIT.hnd_int_map)
+    @lock JIT.hnd_lock begin
+        empty!(JIT.hnd_string_map)
+        empty!(JIT.hnd_int_map)
+    end
 
     @static if VERSION < v"1.11.0-DEV.1552"
         # Inference results, kept by Enzyme itself on versions where Julia's own cache does

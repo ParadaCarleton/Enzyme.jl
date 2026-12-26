@@ -33,24 +33,33 @@ function LLVM.dispose(ci::CompilerInstance)
 end
 
 const jit = Ref{CompilerInstance}()
-const tm = Ref{TargetMachine}() # for opt pipeline
 
-get_tm() = tm[]
+# The target machines of the opt pipeline, by thread. A target machine fills a table of
+# subtargets as passes ask for them, without a lock, so two compilations must not share one.
+const tms = Dict{Int, TargetMachine}()
+const tms_lock = ReentrantLock()
+
+function get_tm()
+    return @lock tms_lock get!(tms, Threads.threadid()) do
+        new_tm(jit[].jit.triple)
+    end
+end
 get_jit() = jit[].jit
 
 const hnd_string_map = Dict{String, Ref{Ptr{Cvoid}}}()
 const hnd_int_map = Dict{Int, Ref{Ptr{Cvoid}}}()
+const hnd_lock = ReentrantLock()
 
 function fix_ptr_lookup(name)
     if startswith(name, "ejlstr\$") || startswith(name, "ejlptr\$")
         _, fname, arg1 = split(name, "\$")
         if startswith(name, "ejlstr\$")
-            hnd_cache = get!(hnd_string_map, arg1) do
+            hnd_cache = @lock hnd_lock get!(hnd_string_map, arg1) do
                 Ref{Ptr{Cvoid}}(C_NULL)
             end
         else
             arg1 = parse(Int, arg1)
-            hnd_cache = get!(hnd_int_map, arg1) do
+            hnd_cache = @lock hnd_lock get!(hnd_int_map, arg1) do
                 Ref{Ptr{Cvoid}}(C_NULL)
             end
             arg1 = reinterpret(Ptr{Cchar}, arg1)
@@ -84,7 +93,15 @@ function define_julia_jit_symbol(jd, lljit, name::String)
     return true
 end
 
-function setup_globals()
+function dispose_tms!()
+    @lock tms_lock begin
+        foreach(dispose, values(tms))
+        empty!(tms)
+    end
+    return nothing
+end
+
+function new_tm(triple)
     opt_level = Base.JLOptions().opt_level
     if opt_level < 2
         optlevel = LLVM.CodeGenOptLevel.None
@@ -94,13 +111,15 @@ function setup_globals()
         optlevel = LLVM.CodeGenOptLevel.Aggressive
     end
 
-    lljit = JuliaOJIT()
-
-    tempTM = LLVM.JITTargetMachine(;
-        triple = lljit.triple, cpu = cpu_name(), features = cpu_features(), opt_level = optlevel
+    tm = LLVM.JITTargetMachine(;
+        triple = triple, cpu = cpu_name(), features = cpu_features(), opt_level = optlevel
     )
-    LLVM.asm_verbosity!(tempTM, true)
-    tm[] = tempTM
+    LLVM.asm_verbosity!(tm, true)
+    return tm
+end
+
+function setup_globals()
+    lljit = JuliaOJIT()
 
     es = lljit.execution_session
 
@@ -185,7 +204,7 @@ function __init__()
     define!(jd_globals, absolute_symbols(pairs))
 
     return atexit() do
-        dispose(tm[])
+        dispose_tms!()
     end
 end
 

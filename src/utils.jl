@@ -42,6 +42,13 @@ const Derived = 11
 export Tracked, Derived
 
 const captured_constants = Base.IdSet{Any}()
+const captured_constants_lock = ReentrantLock()
+
+# Keep `val` alive for the session, since compiled code holds its address.
+function root_globally!(@nospecialize(val))
+    @lock captured_constants_lock push!(captured_constants, val)
+    return nothing
+end
 
 function unsafe_nothing_to_llvm(mod::LLVM.Module)
     globs = mod.globals
@@ -61,11 +68,11 @@ function unsafe_to_ptr(@nospecialize(val))
     if !Base.ismutable(val)
         val = Core.Box(val) # FIXME many objects could be leaked here
         @assert Base.ismutable(val)
-        push!(captured_constants, val) # Globally root
+        root_globally!(val)
         ptr = unsafe_load(Base.reinterpret(Ptr{Ptr{Cvoid}}, Base.pointer_from_objref(val)))
     else
         @assert Base.ismutable(val)
-        push!(captured_constants, val) # Globally root
+        root_globally!(val)
         ptr = Base.pointer_from_objref(val)
     end
     return ptr
