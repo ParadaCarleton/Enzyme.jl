@@ -141,12 +141,13 @@ function setup_macro_wraps(
             if forwardMode
                 dupexpr = if Width == 1
                     quote
-                        iterate_unwrap_fwd_dup($(primargs[i]), $(shadowargs[i]))
+                        iterate_unwrap_fwd_dup(Val(RuntimeActivity), $(primargs[i]), $(shadowargs[i]))
                     end
                 else
                     quote
                         iterate_unwrap_fwd_batchdup(
                             Val($Width),
+                            Val(RuntimeActivity),
                             $(primargs[i]),
                             $(shadowargs[i]),
                         )
@@ -900,12 +901,48 @@ end
     end
 end
 
-@inline function iterate_unwrap_fwd_dup(args, dargs)
+"""
+    shares_element(args, dargs, i)
+
+Whether element `i` of the list `args` and of its shadow `dargs` is one object.
+With runtime activity, the shadow of a constant is the constant itself. An immutable
+constant shows this in the pointers of its lists alone: once loaded, its numbers would
+pass for its derivative.
+A seed must therefore box its numbers anew, as for every other read under runtime
+activity: a shallow copy of a list shares them, and its slope is zero.
+"""
+@inline shares_element(args::Any, dargs::Any, i::Integer)::Bool = false
+
+@inline function shares_element(args::Core.SimpleVector, dargs::Core.SimpleVector, i::Integer)::Bool
+    @boundscheck begin
+        1 <= i <= length(args) || throw(BoundsError(args, i))
+        1 <= i <= length(dargs) || throw(BoundsError(dargs, i))
+    end
+    # A `SimpleVector` is its length, then one pointer an element.
+    return GC.@preserve args dargs begin
+        element_pointer(list) = unsafe_load(ccall(:jl_value_ptr, Ptr{Ptr{Cvoid}}, (Any,), list), i + 1)
+        element_pointer(args) == element_pointer(dargs)
+    end
+end
+
+@inline function shares_element(args::Array{T}, dargs::Array{T}, i::Integer)::Bool where {T}
+    Base.allocatedinline(T) && return false
+    @boundscheck begin
+        checkbounds(args, i)
+        checkbounds(dargs, i)
+    end
+    return GC.@preserve args dargs begin
+        element_pointer(list) = unsafe_load(Ptr{Ptr{Cvoid}}(pointer(list)), i)
+        element_pointer(args) == element_pointer(dargs)
+    end
+end
+
+@inline function iterate_unwrap_fwd_dup(::Val{RuntimeActivity}, args, dargs) where {RuntimeActivity}
     return ntuple(Val(length(args))) do i
         Base.@_inline_meta
         arg = args[i]
         ty = Core.Typeof(arg)
-        if guaranteed_const(ty)
+        if guaranteed_const(ty) || (RuntimeActivity && shares_element(args, dargs, i))
             Const(arg)
         else
             Duplicated(arg, dargs[i])
@@ -914,7 +951,7 @@ end
 end
 
 
-@inline function iterate_unwrap_fwd_batchdup(::Val{Width}, args, dargs) where {Width}
+@inline function iterate_unwrap_fwd_batchdup(::Val{Width}, ::Val{RuntimeActivity}, args, dargs) where {Width, RuntimeActivity}
     return ntuple(Val(length(args))) do i
         Base.@_inline_meta
         arg = args[i]
@@ -922,12 +959,20 @@ end
         if guaranteed_const(ty)
             Const(arg)
         else
-            BatchDuplicated(
-                arg, ntuple(Val(Width)) do j
-                    Base.@_inline_meta
-                    dargs[j][i]
+            inactive = ntuple(Val(Width)) do lane
+                Base.@_inline_meta
+                RuntimeActivity && shares_element(args, dargs[lane], i)
+            end
+            all(inactive) && return Const(arg)
+            tangents = ntuple(Val(Width)) do lane
+                Base.@_inline_meta
+                if inactive[lane] && !ismutabletype(ty)
+                    _newstruct_zero_inactive(arg)
+                else
+                    dargs[lane][i]
                 end
-            )
+            end
+            BatchDuplicated(arg, tangents)
         end
     end
 end
