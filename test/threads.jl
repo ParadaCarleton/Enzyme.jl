@@ -984,42 +984,61 @@ end
     end
 end
 
-"""LLVM code of a function that multiplies its first argument by the second `factors` times."""
+"""LLVM code of a function that calls `signal`, then multiplies its first argument by the second `factors` times."""
 function long_product(factors::Integer)::String
     lines = ("  %x$factor = fmul double %x$(factor - 1), %y" for factor in 1:factors)
-    return "define double @long_product(double %x0, double %y) {\n$(join(lines, '\n'))\n  ret double %x$factors\n}\n"
+    return """
+    declare void @signal() "enzyme_inactive"
+    define double @long_product(double %x0, double %y) {
+      call void @signal()
+    $(join(lines, '\n'))
+      ret double %x$factors
+    }
+    """
 end
 
-"""Set `started`, then synthesize the forward derivative of `long_product(factors)` in one C++ call. Return the seconds of that call."""
-function synthesis_seconds!(started::Threads.Atomic{Bool}, factors::Integer)::Float64
+"""
+Synthesize the forward derivative of `long_product(factors)` in one C++ call. Return the seconds from the signal to the end of that call.
+C++ calls `rule`, a type rule that writes the time to `signaled`, from inside the synthesis.
+"""
+function seconds_after_signal!(signaled::Threads.Atomic{UInt64}, rule::Ptr{Cvoid}, factors::Integer)::Float64
     return LLVM.Context() do ctx
         logic = Enzyme.Logic()
-        types = Enzyme.TypeAnalysis(logic)
+        types = Enzyme.TypeAnalysis(logic, Dict{String, API.CustomRuleType}("signal" => rule))
         product = LLVM.functions(parse(LLVM.Module, long_product(factors)))["long_product"]
         number() = Enzyme.TypeTree(API.DT_Double, -1, ctx)
         info = Enzyme.FnTypeInfo(number(), [number(), number()], [API.IntList(), API.IntList()])
         moving = [API.DFT_DUP_ARG, API.DFT_DUP_ARG]
-        started[] = true
-        return @elapsed API.EnzymeCreateForwardDiff(
+        API.EnzymeCreateForwardDiff(
             logic, product, API.DFT_DUP_ARG, moving, types, true, API.DEM_ForwardMode, false, false, 1, C_NULL, info, UInt8[0, 0],
         )
+        return (time_ns() - signaled[]) / 1.0e9
     end
+end
+
+const SIGNALED = Threads.Atomic{UInt64}(0)
+"""A type rule that writes the time of its first call to `SIGNALED`."""
+function signal_time(::Cint, ::API.CTypeTreeRef, ::Ptr{API.CTypeTreeRef}, ::Ptr{API.IntList}, ::Csize_t, ::LLVM.API.LLVMValueRef, ::Ptr{Cvoid})::UInt8
+    Threads.atomic_cas!(SIGNALED, UInt64(0), time_ns())
+    return false
 end
 
 # The synthesis of a large derivative is one C++ call, here of a second or more. Other threads must not wait for its end to collect garbage.
 @testset "A garbage collection runs during a synthesis" begin
     if Threads.nthreads() > 1 && VERSION >= v"1.13.0-DEV"
-        # Compile the path to the C++ call first. A collection could otherwise run while Julia compiles it.
-        synthesis_seconds!(Threads.Atomic{Bool}(false), 10)
-        started = Threads.Atomic{Bool}(false)
-        synthesis = Threads.@spawn synthesis_seconds!(started, 2_500)
+        rule = @cfunction(signal_time, UInt8, (Cint, API.CTypeTreeRef, Ptr{API.CTypeTreeRef}, Ptr{API.IntList}, Csize_t, LLVM.API.LLVMValueRef, Ptr{Cvoid}))
+        # Compile the path to the C++ call first. The signal then comes from the second synthesis alone.
+        seconds_after_signal!(SIGNALED, rule, 10)
+        SIGNALED[] = 0
+        synthesis = Threads.@spawn seconds_after_signal!(SIGNALED, rule, 2_500)
         # Do not yield: this thread could then run the synthesis itself.
-        while !started[]
+        while iszero(SIGNALED[])
             GC.safepoint()
         end
-        # The synthesis is inside the C++ call by the end of this sleep.
-        Libc.systemsleep(0.05)
-        collection = @elapsed GC.gc()
-        @test collection < fetch(synthesis) / 2
+        # The wait for the other threads to stop. The collection itself can take seconds in a process with a large heap.
+        before = Base.gc_num().total_time_to_safepoint
+        GC.gc(false)
+        waited = (Base.gc_num().total_time_to_safepoint - before) / 1.0e9
+        @test waited < fetch(synthesis) / 2
     end
 end
