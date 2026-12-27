@@ -1,5 +1,7 @@
 using Enzyme
+using LLVM
 using Test
+import Enzyme: API
 
 function task_square!(x)
     return Task() do
@@ -961,5 +963,63 @@ end
             running[] = false
             wait(collector)
         end
+    end
+end
+
+# C++ reads the argument trees from Julia's memory, so a collection during the call must leave them.
+@testset "The type information of a call keeps its argument trees" begin
+    LLVM.Context() do ctx
+        number() = Enzyme.TypeTree(API.DT_Double, -1, ctx)
+        trees = [number() for _ in 1:40]
+        passed = Base.cconvert(API.CFnTypeInfo, Enzyme.FnTypeInfo(number(), trees, fill(API.IntList(), 40)))
+        GC.@preserve passed begin
+            # Inlined here, the conversion could leave a root of its own in this frame.
+            raw = Base.invokelatest(Base.unsafe_convert, API.CFnTypeInfo, passed)
+            GC.gc()
+            # Write over the memory that the collection freed. An array that grew holds room for more than its 40 entries.
+            written = [fill(typemax(UInt), room) for room in 20:200 for _ in 1:2_000]
+            @test unsafe_load.(raw.Arguments, 1:40) == [tree.ref for tree in trees]
+            @test all(array -> last(array) == typemax(UInt), written)
+        end
+    end
+end
+
+"""LLVM code of a function that multiplies its first argument by the second `factors` times."""
+function long_product(factors::Integer)::String
+    lines = ("  %x$factor = fmul double %x$(factor - 1), %y" for factor in 1:factors)
+    return "define double @long_product(double %x0, double %y) {\n$(join(lines, '\n'))\n  ret double %x$factors\n}\n"
+end
+
+"""Set `started`, then synthesize the forward derivative of `long_product(factors)` in one C++ call. Return the seconds of that call."""
+function synthesis_seconds!(started::Threads.Atomic{Bool}, factors::Integer)::Float64
+    return LLVM.Context() do ctx
+        logic = Enzyme.Logic()
+        types = Enzyme.TypeAnalysis(logic)
+        product = LLVM.functions(parse(LLVM.Module, long_product(factors)))["long_product"]
+        number() = Enzyme.TypeTree(API.DT_Double, -1, ctx)
+        info = Enzyme.FnTypeInfo(number(), [number(), number()], [API.IntList(), API.IntList()])
+        moving = [API.DFT_DUP_ARG, API.DFT_DUP_ARG]
+        started[] = true
+        return @elapsed API.EnzymeCreateForwardDiff(
+            logic, product, API.DFT_DUP_ARG, moving, types, true, API.DEM_ForwardMode, false, false, 1, C_NULL, info, UInt8[0, 0],
+        )
+    end
+end
+
+# The synthesis of a large derivative is one C++ call, here of a second or more. Other threads must not wait for its end to collect garbage.
+@testset "A garbage collection runs during a synthesis" begin
+    if Threads.nthreads() > 1 && VERSION >= v"1.13.0-DEV"
+        # Compile the path to the C++ call first. A collection could otherwise run while Julia compiles it.
+        synthesis_seconds!(Threads.Atomic{Bool}(false), 10)
+        started = Threads.Atomic{Bool}(false)
+        synthesis = Threads.@spawn synthesis_seconds!(started, 2_500)
+        # Do not yield: this thread could then run the synthesis itself.
+        while !started[]
+            GC.safepoint()
+        end
+        # The synthesis is inside the C++ call by the end of this sleep.
+        Libc.systemsleep(0.05)
+        collection = @elapsed GC.gc()
+        @test collection < fetch(synthesis) / 2
     end
 end

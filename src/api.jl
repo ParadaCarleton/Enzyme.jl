@@ -18,6 +18,21 @@ module LibEnzyme
     using Enzyme_jll: libEnzyme
     import LLVM.API: LLVMBuilderRef, LLVMContextRef, LLVMModuleRef, LLVMTypeRef, LLVMValueRef
 
+    """
+        @long_ccall library.name(argument::Type, ...)::Type
+
+    A `@ccall` that can run for minutes, such as the synthesis of a large derivative.
+
+    A garbage collection starts only when every thread has stopped or is GC-safe. The option
+    `gc_safe` marks this thread as such during the call, so the other threads do not wait for its
+    end. Each `@cfunction` callback leaves the GC-safe state until it returns, and an exception
+    restores the state of its handler. Julia knows the option since 1.13.
+    """
+    macro long_ccall(call)
+        options = VERSION >= v"1.13.0-DEV" ? (:(gc_safe = true),) : ()
+        return esc(Expr(:macrocall, GlobalRef(Base, Symbol("@ccall")), __source__, options..., call))
+    end
+
     include("api/libEnzyme_h.jl")
 end
 
@@ -275,54 +290,29 @@ function EnzymeCreateAugmentedPrimal(
         atomicAdd,
     )
     subsequent_calls_may_write = true
-    return ccall(
-        (:EnzymeCreateAugmentedPrimal, libEnzyme),
-        EnzymeAugmentedReturnPtr,
-        (
-            EnzymeLogicRef,
-            LLVMValueRef,
-            LLVM.API.LLVMBuilderRef,
-            LLVMValueRef,
-            CDIFFE_TYPE,
-            Ptr{CDIFFE_TYPE},
-            Csize_t,
-            EnzymeTypeAnalysisRef,
-            UInt8,
-            UInt8,
-            CFnTypeInfo,
-            UInt8,
-            Ptr{UInt8},
-            Csize_t,
-            Ptr{UInt8},
-            Csize_t,
-            UInt8,
-            UInt8,
-            UInt8,
-            Cuint,
-            UInt8,
-        ),
-        logic,
-        C_NULL,
-        C_NULL,
-        todiff,
-        retType,
-        constant_args,
-        length(constant_args),
-        TA,
-        returnUsed,
-        shadowReturnUsed,
-        typeInfo,
-        subsequent_calls_may_write,
-        uncacheable_args,
-        length(uncacheable_args),
-        nowrite_shadows,
-        length(nowrite_shadows),
-        forceAnonymousTape,
-        runtimeActivity,
-        strongZero,
-        width,
-        atomicAdd,
-    )
+    return LibEnzyme.@long_ccall libEnzyme.EnzymeCreateAugmentedPrimal(
+        logic::EnzymeLogicRef,
+        C_NULL::LLVMValueRef,
+        C_NULL::LLVM.API.LLVMBuilderRef,
+        todiff::LLVMValueRef,
+        retType::CDIFFE_TYPE,
+        constant_args::Ptr{CDIFFE_TYPE},
+        length(constant_args)::Csize_t,
+        TA::EnzymeTypeAnalysisRef,
+        returnUsed::UInt8,
+        shadowReturnUsed::UInt8,
+        typeInfo::CFnTypeInfo,
+        subsequent_calls_may_write::UInt8,
+        uncacheable_args::Ptr{UInt8},
+        length(uncacheable_args)::Csize_t,
+        nowrite_shadows::Ptr{UInt8},
+        length(nowrite_shadows)::Csize_t,
+        forceAnonymousTape::UInt8,
+        runtimeActivity::UInt8,
+        strongZero::UInt8,
+        width::Cuint,
+        atomicAdd::UInt8,
+    )::EnzymeAugmentedReturnPtr
 end
 
 function CreateTypeAnalysis(logic, rulenames, rules)

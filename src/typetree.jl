@@ -637,22 +637,19 @@ struct FnTypeInfo
     argTTs::Vector{TypeTree}
     known_values::Vector{API.IntList}
 end
-Base.cconvert(::Type{API.CFnTypeInfo}, fnti::FnTypeInfo) = fnti
-function Base.unsafe_convert(::Type{API.CFnTypeInfo}, fnti::FnTypeInfo)
-    args_kv = Base.unsafe_convert(
-        Ptr{API.IntList},
-        Base.cconvert(Ptr{API.IntList}, fnti.known_values),
-    )
-    rTT = Base.unsafe_convert(API.CTypeTreeRef, Base.cconvert(API.CTypeTreeRef, fnti.rTT))
 
-    tts = API.CTypeTreeRef[]
-    for tt in fnti.argTTs
-        raw_tt = Base.unsafe_convert(API.CTypeTreeRef, Base.cconvert(API.CTypeTreeRef, tt))
-        push!(tts, raw_tt)
-    end
-    argTTs = Base.unsafe_convert(
-        Ptr{API.CTypeTreeRef},
-        Base.cconvert(Ptr{API.CTypeTreeRef}, tts),
-    )
-    return API.CFnTypeInfo(argTTs, rTT, args_kv)
+"""
+A `FnTypeInfo` for the time of a C call. C++ reads `argument_trees` through the address that it gets, so
+the array belongs to this object: the call keeps the object, and with it the array, from a garbage collection.
+"""
+struct PassedFnTypeInfo
+    info::FnTypeInfo
+    argument_trees::Vector{API.CTypeTreeRef}
+end
+function Base.cconvert(::Type{API.CFnTypeInfo}, info::FnTypeInfo)
+    return PassedFnTypeInfo(info, API.CTypeTreeRef[Base.unsafe_convert(API.CTypeTreeRef, tree) for tree in info.argTTs])
+end
+function Base.unsafe_convert(::Type{API.CFnTypeInfo}, passed::PassedFnTypeInfo)
+    (; info, argument_trees) = passed
+    return API.CFnTypeInfo(pointer(argument_trees), Base.unsafe_convert(API.CTypeTreeRef, info.rTT), pointer(info.known_values))
 end

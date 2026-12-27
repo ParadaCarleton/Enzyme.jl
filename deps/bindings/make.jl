@@ -81,6 +81,14 @@ function main(args)
     ctx = create_context([header], clang_args, options)
     build!(ctx)
 
+    # The synthesis of a derivative can run for minutes. `@long_ccall` (src/api.jl) lets a garbage collection start meanwhile.
+    bindings = read(output, String)
+    for name in ("EnzymeCreateForwardDiff", "EnzymeCreatePrimalAndGradient")
+        occursin("@ccall libEnzyme.$name(", bindings) || error("$name is not in $output")
+        bindings = replace(bindings, "@ccall libEnzyme.$name(" => "@long_ccall libEnzyme.$name(")
+    end
+    write(output, bindings)
+
     Runic.main(["--inplace", output])
     return
 end
