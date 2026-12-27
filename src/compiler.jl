@@ -3619,9 +3619,7 @@ function enzyme!(
         convert(API.CDIFFE_TYPE, rt)
     end
 
-    LLVM.@dispose logic = Logic() begin
-
-        TA = TypeAnalysis(logic)
+    LLVM.@dispose logic = Logic() TA = TypeAnalysis(logic) begin
 
         retTT = if !isa(actualRetType, Union) &&
                 actualRetType <: Tuple &&
@@ -6683,7 +6681,26 @@ function alloca_memtransfer_entries(world::UInt, alloca::LLVM.AllocaInst, offset
     return entries
 end
 
+"""
+    compile_unhooked_impl(output, job)
+
+Compile `job` with a target machine of its own, and free the machine afterwards.
+A machine that ran an optimization pass keeps about 0.7 MB of subtarget tables.
+"""
 function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
+    target_machine = GPUCompiler.llvm_machine(job.config.target)
+    try
+        return compile_unhooked_impl(output, job, target_machine)
+    finally
+        target_machine === nothing || LLVM.dispose(target_machine)
+    end
+end
+
+function compile_unhooked_impl(
+        output::Symbol,
+        job::CompilerJob{<:EnzymeTarget},
+        target_machine::Union{Nothing, LLVM.TargetMachine},
+    )
     @assert output == :llvm
 
     config = job.config
@@ -6981,10 +6998,6 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         )
     end
 
-    # if primal_job.config.target isa GPUCompiler.NativeCompilerTarget
-    #     target_machine = JIT.get_tm()
-    # else
-    target_machine = GPUCompiler.llvm_machine(job.config.target)
     target_info = if isdefined(GPUCompiler, :llvm_targetinfo)
         GPUCompiler.llvm_targetinfo(job.config.target)
     else
