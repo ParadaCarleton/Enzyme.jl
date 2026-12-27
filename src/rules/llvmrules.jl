@@ -621,7 +621,7 @@ function arraycopy_common(fwd, B, orig, shadowsrc, gutils, shadowdst, enzyme_ctx
         shadowdst = invert_pointer(gutils, orig, B)
     end
 
-    tt = TypeTree(API.EnzymeGradientUtilsAllocAndGetTypeTree(gutils, orig))
+    tt = owned_type_tree(API.EnzymeGradientUtilsAllocAndGetTypeTree(gutils, orig))
     mod = orig.parent.parent.parent
     dl = string(mod.datalayout)
     # memory stores the data pointer after a length

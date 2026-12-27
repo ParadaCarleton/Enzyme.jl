@@ -59,8 +59,8 @@ end
 
 @testset "a compiled derivative keeps little C memory" begin
     if counts_allocations()
-        # A target machine that nobody frees keeps 0.7 MB.
-        @test kept_bytes(1; warmup = 5, compiled = 20) < 400_000
+        # A target machine that nobody frees keeps 0.7 MB, and the type trees keep 0.09 MB.
+        @test kept_bytes(1; warmup = 5, compiled = 20) < 100_000
         # The type analysis of this larger function keeps 0.7 MB.
         @test kept_bytes(60; warmup = 2, compiled = 10) < 700_000
     else

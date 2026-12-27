@@ -1,6 +1,7 @@
 using Enzyme
 using LLVM
 using Test
+import GPUCompiler
 
 import Enzyme: typetree, TypeTree, API, make_zero
 
@@ -8,6 +9,72 @@ const ctx = LLVM.Context()
 const dl = string(LLVM.DataLayout(LLVM.JITTargetMachine()))
 
 tt(T) = string(typetree(T, ctx, dl))
+
+@testset "Type tree ownership across compilation scopes" begin
+    world = Base.get_world_counter()
+    outer = Enzyme.EnzymeContext(world)
+    inner = Enzyme.EnzymeContext(world)
+    Enzyme.@with Enzyme.ENZYME_CONTEXT => outer begin
+        tree = TypeTree()
+        Enzyme.@with Enzyme.ENZYME_CONTEXT => inner begin
+            LLVM.dispose(tree)
+        end
+        @test isempty(outer.type_trees)
+        @test_throws ArgumentError Base.unsafe_convert(API.CTypeTreeRef, tree)
+    end
+    empty!(outer.type_trees)
+
+    tree = Enzyme.@with Enzyme.ENZYME_CONTEXT => outer begin
+        TypeTree()
+    end
+    Enzyme.free_type_trees!(outer)
+    @test_throws ArgumentError Base.unsafe_convert(API.CTypeTreeRef, tree)
+end
+
+@testset "Type tree memo reuse across compilation scopes" begin
+    world = Base.get_world_counter()
+    first_job = Enzyme.EnzymeContext(world)
+    second_job = Enzyme.EnzymeContext(world)
+    seen = Enzyme.TypeTreeTable()
+    old_tree = Enzyme.@with Enzyme.ENZYME_CONTEXT => first_job begin
+        typetree(Float64, ctx, dl, seen)
+    end
+    Enzyme.free_type_trees!(first_job)
+    try
+        new_tree = Enzyme.@with Enzyme.ENZYME_CONTEXT => second_job begin
+            typetree(Float64, ctx, dl, seen)
+        end
+        @test new_tree !== old_tree
+        @test new_tree.ref != C_NULL
+    finally
+        Enzyme.free_type_trees!(second_job)
+    end
+end
+
+struct FailingTypeTreeTarget <: GPUCompiler.AbstractCompilerTarget
+    tree::Base.RefValue{TypeTree}
+end
+
+"Allocate a type tree before reporting a target machine failure."
+function GPUCompiler.llvm_machine(target::FailingTypeTreeTarget)
+    target.tree[] = TypeTree()
+    error("Target machine creation failed")
+end
+
+@testset "Type tree cleanup on target machine failure" begin
+    tree_ref = Ref{TypeTree}()
+    native_job = Enzyme.Compiler.get_job(identity, Active, Tuple{Active{Float64}})
+    target = Enzyme.Compiler.EnzymeTarget(FailingTypeTreeTarget(tree_ref))
+    config = GPUCompiler.CompilerConfig(native_job.config; target)
+    job = GPUCompiler.CompilerJob(native_job.source, config, native_job.world)
+    @test_throws "Target machine creation failed" GPUCompiler.compile_unhooked(:llvm, job)
+    tree = tree_ref[]
+    try
+        @test_throws ArgumentError Base.unsafe_convert(API.CTypeTreeRef, tree)
+    finally
+        tree.ref == C_NULL || LLVM.dispose(tree)
+    end
+end
 
 @enum MyEnum Default Success
 

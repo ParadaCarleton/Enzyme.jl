@@ -2,22 +2,62 @@
 # - type tags?
 # - recursive types
 
-import LLVM: refcheck
 import GPUCompiler
-LLVM.@checked struct TypeTree
-    ref::API.CTypeTreeRef
-end
-Base.unsafe_convert(::Type{API.CTypeTreeRef}, tt::TypeTree) = tt.ref
-LLVM.dispose(tt::TypeTree) = API.EnzymeFreeTypeTree(tt)
 
-TypeTree() = TypeTree(API.EnzymeNewTypeTree())
-TypeTree(CT, ctx) = TypeTree(API.EnzymeNewTypeTreeCT(CT, ctx))
+TypeTree(ref::API.CTypeTreeRef) = TypeTree(ref, nothing)
+
+function Base.unsafe_convert(::Type{API.CTypeTreeRef}, tree::TypeTree)
+    ref = tree.ref
+    ref == C_NULL && throw(ArgumentError("Type tree has been disposed"))
+    return ref
+end
+
+"""
+    owned_type_tree(ref)
+
+Wrap an owned type tree. Register it with the active compilation for cleanup.
+"""
+function owned_type_tree(ref::API.CTypeTreeRef)::TypeTree
+    owner = isassigned(ENZYME_CONTEXT) ? ENZYME_CONTEXT[].type_trees : nothing
+    tree = TypeTree(ref, owner)
+    owner === nothing || push!(owner, tree)
+    return tree
+end
+
+function release_type_tree!(tree::TypeTree)::Nothing
+    ref = Base.unsafe_convert(API.CTypeTreeRef, tree)
+    tree.ref = C_NULL
+    tree.owner = nothing
+    API.EnzymeFreeTypeTree(ref)
+    return nothing
+end
+
+function LLVM.dispose(tree::TypeTree)::Nothing
+    owner = tree.owner
+    release_type_tree!(tree)
+    owner === nothing || delete!(owner, tree)
+    return nothing
+end
+
+"""
+    free_type_trees!(enzyme_ctx)
+
+Free every type tree that the compilation of `enzyme_ctx` made and still holds.
+"""
+function free_type_trees!(enzyme_ctx::EnzymeContext)::Nothing
+    foreach(release_type_tree!, enzyme_ctx.type_trees)
+    empty!(enzyme_ctx.type_trees)
+    return nothing
+end
+
+TypeTree() = owned_type_tree(API.EnzymeNewTypeTree())
+TypeTree(CT, ctx) = owned_type_tree(API.EnzymeNewTypeTreeCT(CT, ctx))
 function TypeTree(CT, idx, ctx)
     tt = TypeTree(CT, ctx)
     only!(tt, idx)
     return tt
 end
-Base.copy(tt::TypeTree) = TypeTree(API.EnzymeNewTypeTreeTR(tt))
+Base.copy(tt::TypeTree) = owned_type_tree(API.EnzymeNewTypeTreeTR(tt))
 Base.copy!(dst::TypeTree, src::TypeTree) = API.EnzymeSetTypeTree(dst, src)
 
 function Base.string(tt::TypeTree)
@@ -373,11 +413,11 @@ function typetree(@nospecialize(T::Type), ctx, dl, seen = TypeTreeTable())
         if tree === nothing
             return TypeTree() # stop recursion, but don't cache
         end
-    else
-        seen[T] = nothing # place recursion marker
-        tree = typetree_inner(T, ctx, dl, seen)
-        seen[T] = tree
+        tree.ref == C_NULL || return tree
     end
+    seen[T] = nothing # place recursion marker
+    tree = typetree_inner(T, ctx, dl, seen)
+    seen[T] = tree
     return tree::TypeTree
 end
 

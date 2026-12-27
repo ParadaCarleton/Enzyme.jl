@@ -124,8 +124,14 @@ export EnzymeRules
 include("pmap.jl")
 
 import LLVM
+import LLVM: refcheck
 using ScopedValues: ScopedValue, @with
 include("api.jl")
+
+LLVM.@checked mutable struct TypeTree
+    ref::API.CTypeTreeRef
+    owner::Union{Nothing, Base.IdSet{TypeTree}}
+end
 
 Base.convert(::Type{API.CDerivativeMode}, ::ReverseMode) = API.DEM_ReverseModeCombined
 Base.convert(::Type{API.CDerivativeMode}, ::ReverseModeSplit) = API.DEM_ReverseModeGradient
@@ -174,6 +180,8 @@ mutable struct EnzymeContext
     # The `deps` of the activity results the compilation used, one vector per result; see
     # `Compiler.active_reg` and `Compiler.activity_deps`.
     activity_deps::Base.IdSet{Any}
+    # The type trees the compilation made and has not freed; see `free_type_trees!`.
+    type_trees::Base.IdSet{TypeTree}
     # The world age in which the compiler itself is running (as opposed to `world`, which
     # is the world of the user code being differentiated). Restored in C -> Julia
     # `@cfunction` callbacks so they stay in the compiler's world (e.g. a `FrozenWorld` or
@@ -192,6 +200,7 @@ mutable struct EnzymeContext
         Any[],
         true,
         Base.IdSet{Any}(),
+        Base.IdSet{TypeTree}(),
         ccall(:jl_get_tls_world_age, UInt, ())
     )
 end

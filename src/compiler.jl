@@ -23,6 +23,8 @@ import Enzyme:
     TypeTree,
     typetree,
     typetree_in_world,
+    owned_type_tree,
+    free_type_trees!,
     TypeTreeTable,
     only!,
     shift!,
@@ -6472,21 +6474,25 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
     # is not allowed in the generated functions this runs in, so log to `Core.stderr`
     # for the duration of the compilation, like `@safe_warn` does for a single message.
     logstate = safe_logstate()
-    mod, meta = @static if VERSION < v"1.11-"
-        task = current_task()
-        previous_logstate = task.logstate
-        try
-            task.logstate = logstate
-            @with ENZYME_CONTEXT => enzyme_ctx begin
+    mod, meta = try
+        @static if VERSION < v"1.11-"
+            task = current_task()
+            previous_logstate = task.logstate
+            try
+                task.logstate = logstate
+                @with ENZYME_CONTEXT => enzyme_ctx begin
+                    compile_unhooked_impl(output, job)
+                end
+            finally
+                task.logstate = previous_logstate
+            end
+        else
+            @with ENZYME_CONTEXT => enzyme_ctx Base.CoreLogging.CURRENT_LOGSTATE => logstate begin
                 compile_unhooked_impl(output, job)
             end
-        finally
-            task.logstate = previous_logstate
         end
-    else
-        @with ENZYME_CONTEXT => enzyme_ctx Base.CoreLogging.CURRENT_LOGSTATE => logstate begin
-            compile_unhooked_impl(output, job)
-        end
+    finally
+        free_type_trees!(enzyme_ctx)
     end
     # The code a compilation in progress builds contains this one's, and is only as current
     # as the activity results this one used.

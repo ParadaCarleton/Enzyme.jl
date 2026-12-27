@@ -1777,7 +1777,7 @@ function julia_error(
                 return phi2
             end
 
-            tt = TypeTree(API.EnzymeGradientUtilsAllocAndGetTypeTree(gutils, cur))
+            tt = owned_type_tree(API.EnzymeGradientUtilsAllocAndGetTypeTree(gutils, cur))
             st = API.EnzymeTypeTreeToString(tt)
             st2 = Base.unsafe_string(st)
             API.EnzymeStringFree(st)
@@ -1823,7 +1823,7 @@ function julia_error(
                 if isa(ttval, LLVM.StoreInst)
                     ttval = ttval.operands[1]
                 end
-                tt = TypeTree(API.EnzymeGradientUtilsAllocAndGetTypeTree(gutils, ttval))
+                tt = owned_type_tree(API.EnzymeGradientUtilsAllocAndGetTypeTree(gutils, ttval))
                 st = API.EnzymeTypeTreeToString(tt)
                 print(io, "Type tree: ")
                 println(io, Base.unsafe_string(st))
