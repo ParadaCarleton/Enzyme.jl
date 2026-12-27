@@ -101,7 +101,7 @@ function dispose_tms!()
     return nothing
 end
 
-function new_tm(triple)
+function new_tm(triple::AbstractString)
     opt_level = Base.JLOptions().opt_level
     if opt_level < 2
         optlevel = LLVM.CodeGenOptLevel.None

@@ -45,7 +45,7 @@ const captured_constants = Base.IdSet{Any}()
 const captured_constants_lock = ReentrantLock()
 
 # Keep `val` alive for the session, since compiled code holds its address.
-function root_globally!(@nospecialize(val))
+function root_globally!(@nospecialize(val::Any))
     @lock captured_constants_lock push!(captured_constants, val)
     return nothing
 end

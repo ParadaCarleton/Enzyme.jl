@@ -929,7 +929,7 @@ function try_import_llvmbc(mod::LLVM.Module, flib::String, fname::String, import
 end
 
 """
-    import_cached_autodiff!(mod, ptr, FT)
+    import_cached_autodiff!(mod, ptr, FT, cached)
 
 Make the derivative thunk compiled at `ptr` callable from `mod`, and return the
 function to call in its place.
@@ -952,9 +952,8 @@ for as long as those declarations do: `compile_unhooked` internalizes it again
 once every module is linked (see [`internalize_imported_thunks!`](@ref)), so it
 is inlined and discarded just as a lone import was.
 """
-function import_cached_autodiff!(mod::LLVM.Module, ptr::Ptr{Cvoid}, FT::LLVM.FunctionType)
+function import_cached_autodiff!(mod::LLVM.Module, ptr::Ptr, FT::LLVM.FunctionType, cached::C) where {C}
     enzyme_ctx = enzyme_context()
-    cached = cached_thunk(ptr)::CachedThunk
     # Add the address of the thunk to the name of the entry. Two thunks can have the same
     # entry name: each thunk has its own JITDylib, and Julia's codegen gives names that are
     # unique only in one module (JuliaLang/julia#60031).
@@ -1490,11 +1489,13 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
             ptr_val = convert(Int, ptr_arg)
             ptr = Ptr{Cvoid}(ptr_val)
 
-            if cached_thunk(ptr) !== nothing
+            cached = cached_thunk(ptr)
+            if cached !== nothing
                 replaceWith = import_cached_autodiff!(
                     mod,
                     ptr,
                     inst.called_type,
+                    cached,
                 )
                 # `ptr_arg` is constant data, which has no use list (RAUW on it
                 # asserts on LLVM 21+); retarget this call instead. With typed

@@ -8582,7 +8582,8 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
     )
 end
 
-const cache = Dict{UInt, CompileResult}()
+# A job holds a lock while compiling and a result once published.
+const cache = Dict{UInt, Union{ReentrantLock, CompileResult}}()
 
 """
     CachedThunk
@@ -8617,35 +8618,41 @@ function _compile_and_link(@nospecialize(job::CompilerJob))::CompileResult
     return obj
 end
 
-# Guards `cache`, `autodiff_cache` and `job_locks`. Take it to read or write a table, and
+# Guards `cache` and `autodiff_cache`. Take it to read or write a table, and
 # never keep it during a compilation.
 const cache_lock = ReentrantLock()
 
-# The lock of each job in compilation. A thread that needs a thunk waits for the thread that
-# compiles it, and threads that need different thunks compile at the same time.
-const job_locks = Dict{UInt, ReentrantLock}()
-
 # The thunk whose code is at `ptr`, or `nothing`.
-cached_thunk(ptr::Ptr{Cvoid}) = @lock cache_lock get(autodiff_cache, ptr, nothing)
+cached_thunk(ptr::Ptr) = @lock cache_lock get(autodiff_cache, convert(Ptr{Cvoid}, ptr), nothing)
 
 @inline function cached_compilation(@nospecialize(job::CompilerJob))::CompileResult
-    key = hash(job)
+    return cache_compilation(hash(job)) do
+        invoke_compiler_world(_compile_and_link, job)
+    end
+end
 
-    # NOTE: no use of lock(::Function)/get! to keep stack traces clean
-    obj = @lock cache_lock get(cache, key, nothing)
-    obj === nothing || return obj
-    job_lock = @lock cache_lock get!(ReentrantLock, job_locks, key)
-    lock(job_lock)
-    return try
-        # Another thread can have compiled the job while this one waited.
-        obj = @lock cache_lock get(cache, key, nothing)
-        if obj === nothing
-            obj = invoke_compiler_world(_compile_and_link, job)::CompileResult
-            @lock cache_lock cache[key] = obj
+"""Compile a job once at a time. Replace its lock with the result or remove it after a failure."""
+function cache_compilation(compile_job::F, key::Unsigned)::CompileResult where {F}
+    while true
+        slot = @lock cache_lock get!(ReentrantLock, cache, key)
+        slot isa CompileResult && return slot
+        lock(slot)
+        try
+            current = @lock cache_lock get(cache, key, nothing)
+            current isa CompileResult && return current
+            # Retry against the current entry if the prior owner failed.
+            current === slot || continue
+            result = try
+                compile_job()::CompileResult
+            catch
+                @lock cache_lock delete!(cache, key)
+                rethrow()
+            end
+            @lock cache_lock cache[key] = result
+            return result
+        finally
+            unlock(slot)
         end
-        obj
-    finally
-        unlock(job_lock)
     end
 end
 
@@ -8676,7 +8683,6 @@ function clear_caches!()
     @lock cache_lock begin
         empty!(cache)
         empty!(autodiff_cache)
-        empty!(job_locks)
     end
     empty!(Enzyme.tape_cache)
     @lock Enzyme.captured_constants_lock empty!(Enzyme.captured_constants)
