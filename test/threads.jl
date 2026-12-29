@@ -1042,3 +1042,64 @@ end
         @test waited < fetch(synthesis) / 2
     end
 end
+
+"""Write the time of the first call to `SIGNALED`. This is a pass that changes nothing."""
+function signal_time(::LLVM.Module)::Bool
+    Threads.atomic_cas!(SIGNALED, UInt64(0), time_ns())
+    return false
+end
+
+"""Optimize `long_product(factors)` in one C++ call that starts with the pass `signal_time`. Return the seconds from the signal to its end."""
+function seconds_of_optimization(factors::Integer)::Float64
+    return LLVM.Context() do _
+        mod = parse(LLVM.Module, long_product(factors))
+        LLVM.PassBuilder() do builder
+            pass = LLVM.ModulePass("signal-time", signal_time)
+            LLVM.register!(builder, pass)
+            LLVM.add!(builder, pass)
+            foreach(_ -> LLVM.add!(builder, "function(sroa,instcombine,gvn,reassociate)"), 1:20)
+            LLVM.run!(builder, mod)
+        end
+        return (time_ns() - SIGNALED[]) / 1.0e9
+    end
+end
+@generated optimized_when_generated(::Val{factors}) where {factors} = seconds_of_optimization(factors)
+
+# Enzyme optimizes a derivative in a generated function, where no task can move to another thread.
+@testset "A garbage collection runs during an optimization" begin
+    if Threads.nthreads() > 1 && VERSION >= v"1.13.0-DEV"
+        # Compile the path to the C++ call first. The signal then comes from the second optimization alone.
+        optimized_when_generated(Val(10))
+        SIGNALED[] = 0
+        optimization = Threads.@spawn Base.invokelatest(optimized_when_generated, Val(20_000))
+        while iszero(SIGNALED[])
+            GC.safepoint()
+        end
+        before = Base.gc_num().total_time_to_safepoint
+        GC.gc(false)
+        waited = (Base.gc_num().total_time_to_safepoint - before) / 1.0e9
+        @test waited < fetch(optimization) / 2
+    end
+end
+
+"""A pass that yields, as logging can. Its task can then move to another thread."""
+yielding_pass(::LLVM.Module)::Bool = (foreach(_ -> yield(), 1:20); false)
+
+"""Whether this thread is GC-safe, which code in Julia must never be."""
+in_safe_state()::Bool = !iszero(ccall(:jl_gc_unsafe_enter, Int8, ()))
+
+@testset "A pass that yields leaves no thread marked as GC-safe" begin
+    marked = fetch.(map(1:200) do _
+        Threads.@spawn LLVM.Context() do _
+            mod = parse(LLVM.Module, long_product(10))
+            LLVM.PassBuilder() do builder
+                pass = LLVM.ModulePass("yielding", yielding_pass)
+                LLVM.register!(builder, pass)
+                LLVM.add!(builder, pass)
+                LLVM.run!(builder, mod)
+            end
+            in_safe_state()
+        end
+    end)
+    @test !any(marked)
+end

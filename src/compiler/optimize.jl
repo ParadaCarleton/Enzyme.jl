@@ -3,6 +3,37 @@ function registerEnzymeAndPassPipeline!(pb::PassBuilder)
     return register_callbacks!(pb, enzyme_callback)
 end
 
+@static if VERSION >= v"1.13.0-DEV"
+    """
+        LLVM.API.LLVMRunJuliaPasses(library, mod::LLVM.Module, pipeline, tm, options, extensions)
+
+    Run a pass pipeline on `mod`. Other threads can collect garbage meanwhile.
+
+    The optimization of a large derivative is one C++ call of seconds. A collection waits for the end
+    of a plain call, and every other thread waits with it.
+
+    The call is GC-safe only where Julia allows no task switch, such as in a generated function. The
+    GC state belongs to the thread. A pass in Julia that moved its task to another thread would leave
+    a running thread marked as GC-safe (JuliaLLVM/LLVM.jl#757). Elsewhere this is the plain call.
+
+    LLVM.jl defines this function for untyped arguments, and its `run!` has no option for such a call.
+    """
+    function LLVM.API.LLVMRunJuliaPasses(library::LLVM.Library, mod::LLVM.Module, pipeline, tm, options, extensions)
+        if !ccall(:jl_is_in_pure_context, Bool, ())
+            return invoke(
+                LLVM.API.LLVMRunJuliaPasses, Tuple{LLVM.Library, Any, Any, Any, Any, Any},
+                library, mod, pipeline, tm, options, extensions,
+            )
+        end
+        LLVM.check_library(library, mod, pipeline, tm, options, extensions)
+        run_passes = LLVM.fptr(library, LLVM.library_slots[(:LLVMRunJuliaPasses, true)])
+        return @ccall gc_safe = true $run_passes(
+            mod::LLVM.API.LLVMModuleRef, LLVM.api_cstring_arg(pipeline)::Cstring, tm::LLVM.API.LLVMTargetMachineRef,
+            options::LLVM.API.LLVMPassBuilderOptionsRef, extensions::LLVM.API.LLVMPassBuilderExtensionsRef,
+        )::LLVM.API.LLVMErrorRef
+    end
+end
+
 LLVM.@function_pass "jl-inst-simplify" JLInstSimplifyPass
 LLVM.@module_pass "preserve-nvvm" PreserveNVVMPass
 LLVM.@module_pass "preserve-nvvm-end" PreserveNVVMEndPass
