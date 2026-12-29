@@ -1049,57 +1049,91 @@ function signal_time(::LLVM.Module)::Bool
     return false
 end
 
-"""Optimize `long_product(factors)` in one C++ call that starts with the pass `signal_time`. Return the seconds from the signal to its end."""
-function seconds_of_optimization(factors::Integer)::Float64
+"""The time at which the last optimization of `optimize_after_signal` left its C++ call."""
+const ENDED = Threads.Atomic{UInt64}(0)
+
+"""Optimize a long product in one C++ call: the pass `signal_time`, then `rounds` rounds of LLVM's passes. Write the time of its end to `ENDED`."""
+function optimize_after_signal(rounds::Integer)::Nothing
     return LLVM.Context() do _
-        mod = parse(LLVM.Module, long_product(factors))
+        mod = parse(LLVM.Module, long_product(20_000))
         LLVM.PassBuilder() do builder
             pass = LLVM.ModulePass("signal-time", signal_time)
             LLVM.register!(builder, pass)
             LLVM.add!(builder, pass)
-            foreach(_ -> LLVM.add!(builder, "function(sroa,instcombine,gvn,reassociate)"), 1:20)
+            foreach(_ -> LLVM.add!(builder, "function(sroa,instcombine,gvn,reassociate)"), 1:rounds)
             LLVM.run!(builder, mod)
+            ENDED[] = time_ns()
         end
-        return (time_ns() - SIGNALED[]) / 1.0e9
+        return nothing
     end
 end
-@generated optimized_when_generated(::Val{factors}) where {factors} = seconds_of_optimization(factors)
+@generated optimized_when_generated(::Val{rounds}) where {rounds} = optimize_after_signal(rounds)
+
+"""
+Collect garbage while another thread optimizes for `rounds` rounds.
+Return whether the optimization went on after the collection, for longer than the collection had waited for the threads to stop.
+The two end together if the collection has to wait for the C++ call.
+"""
+function collects_during_optimization(rounds::Integer)::Bool
+    SIGNALED[] = ENDED[] = 0
+    optimization = Threads.@spawn Base.invokelatest(optimized_when_generated, Val(rounds))
+    # Do not yield: this thread could then run the optimization itself.
+    while iszero(SIGNALED[]) && !istaskdone(optimization)
+        GC.safepoint()
+    end
+    before = Base.gc_num().total_time_to_safepoint
+    GC.gc(false)
+    collected = time_ns()
+    waited = Base.gc_num().total_time_to_safepoint - before
+    wait(optimization)
+    return ENDED[] > collected + waited
+end
 
 # Enzyme optimizes a derivative in a generated function, where no task can move to another thread.
 @testset "A garbage collection runs during an optimization" begin
     if Threads.nthreads() > 1 && VERSION >= v"1.13.0-DEV"
-        # Compile the path to the C++ call first. The signal then comes from the second optimization alone.
-        optimized_when_generated(Val(10))
-        SIGNALED[] = 0
-        optimization = Threads.@spawn Base.invokelatest(optimized_when_generated, Val(20_000))
-        while iszero(SIGNALED[])
-            GC.safepoint()
-        end
-        before = Base.gc_num().total_time_to_safepoint
-        GC.gc(false)
-        waited = (Base.gc_num().total_time_to_safepoint - before) / 1.0e9
-        @test waited < fetch(optimization) / 2
+        # Compile the path to the C++ call first. The signal then comes from the later optimizations alone.
+        optimized_when_generated(Val(1))
+        # A collection of a large heap can outlast a short optimization.
+        @test any(collects_during_optimization, (20, 80, 320))
     end
 end
 
+"""How many runs of `yielding_pass` ended on another thread than they started on."""
+const MOVED_PASSES = Threads.Atomic{Int}(0)
+
 """A pass that yields, as logging can. Its task can then move to another thread."""
-yielding_pass(::LLVM.Module)::Bool = (foreach(_ -> yield(), 1:20); false)
+function yielding_pass(::LLVM.Module)::Bool
+    thread = Threads.threadid()
+    foreach(_ -> yield(), 1:20)
+    Threads.threadid() == thread || Threads.atomic_add!(MOVED_PASSES, 1)
+    return false
+end
 
 """Whether this thread is GC-safe, which code in Julia must never be."""
 in_safe_state()::Bool = !iszero(ccall(:jl_gc_unsafe_enter, Int8, ()))
 
 @testset "A pass that yields leaves no thread marked as GC-safe" begin
-    marked = fetch.(map(1:200) do _
-        Threads.@spawn LLVM.Context() do _
-            mod = parse(LLVM.Module, long_product(10))
-            LLVM.PassBuilder() do builder
-                pass = LLVM.ModulePass("yielding", yielding_pass)
-                LLVM.register!(builder, pass)
-                LLVM.add!(builder, pass)
-                LLVM.run!(builder, mod)
+    if Threads.nthreads() > 1
+        marked = fetch.(map(1:200) do _
+            Threads.@spawn LLVM.Context() do _
+                mod = parse(LLVM.Module, long_product(10))
+                LLVM.PassBuilder() do builder
+                    pass = LLVM.ModulePass("yielding", yielding_pass)
+                    LLVM.register!(builder, pass)
+                    LLVM.add!(builder, pass)
+                    LLVM.run!(builder, mod)
+                end
+                in_safe_state()
             end
-            in_safe_state()
+        end)
+        @test MOVED_PASSES[] > 0
+        @test !any(marked)
+        # A pass can also leave the mark on the thread that its task came from.
+        left_marked = fill(false, Threads.nthreads())
+        Threads.@threads :static for thread in eachindex(left_marked)
+            left_marked[thread] = in_safe_state()
         end
-    end)
-    @test !any(marked)
+        @test !any(left_marked)
+    end
 end
