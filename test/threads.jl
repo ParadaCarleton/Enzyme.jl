@@ -1032,7 +1032,7 @@ end
         SIGNALED[] = 0
         synthesis = Threads.@spawn seconds_after_signal!(SIGNALED, rule, 2_500)
         # Do not yield: this thread could then run the synthesis itself.
-        while iszero(SIGNALED[])
+        while iszero(SIGNALED[]) && !istaskdone(synthesis)
             GC.safepoint()
         end
         # The wait for the other threads to stop. The collection itself can take seconds in a process with a large heap.
@@ -1067,7 +1067,8 @@ function optimize_after_signal(rounds::Integer)::Nothing
         return nothing
     end
 end
-@generated optimized_when_generated(::Val{rounds}) where {rounds} = optimize_after_signal(rounds)
+# Julia keeps the result of each expansion, so a new `tag` makes a call optimize again.
+@generated optimized_when_generated(::Val{tag}, ::Val{rounds}) where {tag, rounds} = optimize_after_signal(rounds)
 
 """
 Collect garbage while another thread optimizes for `rounds` rounds.
@@ -1076,24 +1077,26 @@ The two end together if the collection has to wait for the C++ call.
 """
 function collects_during_optimization(rounds::Integer)::Bool
     SIGNALED[] = ENDED[] = 0
-    optimization = Threads.@spawn Base.invokelatest(optimized_when_generated, Val(rounds))
-    # Do not yield: this thread could then run the optimization itself.
-    while iszero(SIGNALED[]) && !istaskdone(optimization)
+    optimization = Threads.@spawn Base.invokelatest(optimized_when_generated, Val(gensym()), Val(rounds))
+    # Do not yield: this thread could then run the optimization itself. No other thread may be free to start it, so stop after a minute.
+    limit = time_ns() + 60_000_000_000
+    while iszero(SIGNALED[]) && !istaskdone(optimization) && time_ns() < limit
         GC.safepoint()
     end
+    started = !iszero(SIGNALED[])
     before = Base.gc_num().total_time_to_safepoint
     GC.gc(false)
     collected = time_ns()
     waited = Base.gc_num().total_time_to_safepoint - before
     wait(optimization)
-    return ENDED[] > collected + waited
+    return started && ENDED[] > collected + waited
 end
 
 # Enzyme optimizes a derivative in a generated function, where no task can move to another thread.
 @testset "A garbage collection runs during an optimization" begin
     if Threads.nthreads() > 1 && VERSION >= v"1.13.0-DEV"
         # Compile the path to the C++ call first. The signal then comes from the later optimizations alone.
-        optimized_when_generated(Val(1))
+        optimized_when_generated(Val(gensym()), Val(1))
         # A collection of a large heap can outlast a short optimization.
         @test any(collects_during_optimization, (20, 80, 320))
     end
@@ -1115,6 +1118,7 @@ in_safe_state()::Bool = !iszero(ccall(:jl_gc_unsafe_enter, Int8, ()))
 
 @testset "A pass that yields leaves no thread marked as GC-safe" begin
     if Threads.nthreads() > 1
+        MOVED_PASSES[] = 0
         marked = fetch.(map(1:200) do _
             Threads.@spawn LLVM.Context() do _
                 mod = parse(LLVM.Module, long_product(10))
