@@ -971,7 +971,9 @@ function import_cached_autodiff!(mod::LLVM.Module, ptr::Ptr, FT::LLVM.FunctionTy
     end
 
     @assert !haskey(mod.functions, pname) || isdeclaration(mod.functions[pname])
-    pmod = parse(LLVM.Module, unsafe_wrap(Vector{UInt8}, cached.bitcode))
+    bytes = unpack(cached.bitcode)
+    # LLVM borrows the bytes until parsing finishes.
+    pmod = GC.@preserve bytes parse(LLVM.Module, bytes)
     @assert haskey(pmod.functions, cached.entry)
     LLVM.name!(pmod.functions[cached.entry], pname)
 

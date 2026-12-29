@@ -56,6 +56,7 @@ import EnzymeCore: EnzymeRules, ABI, FFIABI, DefaultABI
 
 using LLVM, LLVM.IR, LLVM.Build, LLVM.Passes, GPUCompiler, Libdl
 import Enzyme_jll
+import ChunkCodecLibZstd: ChunkCodecCore, ZstdDecodeOptions, ZstdEncodeOptions, encode
 
 import GPUCompiler: CompilerJob, compile, safe_name
 using LLVM.Interop
@@ -8476,7 +8477,7 @@ end
 # JIT
 ##
 
-function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module, edges::Vector{Any}, adjoint_name::String, @nospecialize(primal_name::Union{String, Nothing}), @nospecialize(TapeType), prepost::String, activity_deps::Vector{Any})
+function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module, edges::Vector{Any}, adjoint_name::String, @nospecialize(primal_name::Union{String, Nothing}), @nospecialize(TapeType), activity_deps::Vector{Any})
     if job.config.params.ABI <: InlineABI
         return CompileResult(
             Val((Symbol(mod), Symbol(adjoint_name))),
@@ -8522,7 +8523,7 @@ const DumpPrePostOpt = Ref(false)
 const DumpPostOpt = Ref(false)
 
 # actual compilation
-function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, String, JuliaValueTable, Vector{Any}}
+function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, Union{Nothing, Vector{UInt8}}, JuliaValueTable, Vector{Any}}
     config = CompilerConfig(job.config; optimize = false)
     job = CompilerJob(job.source, config, job.world)
     mod_any, meta = compile(:llvm, job)
@@ -8544,9 +8545,9 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
     run!(ReinsertGCMarkerPass(), mod)
 
     # Run post optimization pipeline
-    prepost = if postopt
-        mstr = if job.config.params.ABI <: InlineABI
-            ""
+    prepost_bitcode = if postopt
+        bytes = if job.config.params.ABI <: InlineABI
+            nothing
         else
             fixup_callconv!(mod, JIT.get_tm())
             for f in mod.functions
@@ -8562,7 +8563,7 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
             end
             # Kept for nested differentiation (see autodiff_cache); bitcode
             # is far cheaper to write than textual IR and parses faster.
-            String(convert(Vector{UInt8}, mod))
+            convert(Vector{UInt8}, mod)
         end
         # The bitcode keeps its slots symbolic for a differentiation that imports it, which
         # takes `value_table` along; the code that runs gets the addresses, before it is
@@ -8581,12 +8582,12 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
             propagate_returned!(mod)
             Compiler.JIT.prepare!(mod)
         end
-        mstr
+        bytes
     else
         link_julia_values!(mod, meta)
-        ""
+        nothing
     end
-    # The module string above keeps the rule declarations symbolic for nested
+    # The bitcode above keeps the rule declarations symbolic for nested
     # differentiation; the compiled module binds them to their addresses.
     restore_native_invokes!(mod)
     return (
@@ -8595,7 +8596,7 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
         adjoint_name,
         primal_name,
         meta.TapeType::Type,
-        prepost,
+        prepost_bitcode,
         value_table,
         flatten_activity_deps(meta.activity_deps::Base.IdSet{Any}),
     )
@@ -8603,6 +8604,28 @@ end
 
 # A job holds a lock while compiling and a result once published.
 const cache = Dict{UInt, Union{ReentrantLock, CompileResult}}()
+
+"""
+    PackedBitcode(bitcode::AbstractVector{UInt8})
+
+Compress LLVM bitcode with Zstandard for storage in the thunk cache.
+Use `unpack` to recover the bitcode for nested differentiation.
+"""
+struct PackedBitcode
+    bytes::Vector{UInt8}
+    size::Int
+
+    function PackedBitcode(bitcode::AbstractVector{UInt8})
+        bytes = encode(ZstdEncodeOptions(; compressionLevel = 3), bitcode)
+        # Copy the frame to release the compression buffer's spare capacity.
+        return new(copy(bytes), length(bitcode))
+    end
+end
+
+function unpack(bitcode::PackedBitcode)::Vector{UInt8}
+    bytes = Vector{UInt8}(undef, bitcode.size)
+    return ChunkCodecCore.decode!(ZstdDecodeOptions(), bytes, bitcode.bytes)
+end
 
 """
     CachedThunk
@@ -8614,7 +8637,7 @@ those values (`value_table`, see [`JuliaValueTable`](@ref)).
 """
 struct CachedThunk
     entry::String
-    bitcode::String
+    bitcode::PackedBitcode
     value_table::JuliaValueTable
 end
 
@@ -8622,16 +8645,21 @@ end
 const autodiff_cache = Dict{Ptr{Cvoid}, CachedThunk}()
 
 function _compile_and_link(@nospecialize(job::CompilerJob))::CompileResult
-    mod, edges, adjoint_name, primal_name, TapeType, prepost, value_table, activity_deps = _thunk(job)
-    obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost, activity_deps)
-    # the JIT compiled a copy of the module (or, with the InlineABI, its IR)
-    LLVM.dispose(mod)
+    mod, edges, adjoint_name, primal_name, TapeType, prepost_bitcode, value_table, activity_deps = _thunk(job)
+    bitcode, obj = try
+        packed = prepost_bitcode === nothing ? nothing : PackedBitcode(prepost_bitcode)
+        result = _link(job, mod, edges, adjoint_name, primal_name, TapeType, activity_deps)
+        packed, result
+    finally
+        LLVM.dispose(mod)
+    end
+    bitcode === nothing && return obj
     @lock cache_lock begin
         if obj.adjoint isa Ptr{Nothing}
-            autodiff_cache[obj.adjoint] = CachedThunk(adjoint_name, prepost, value_table)
+            autodiff_cache[obj.adjoint] = CachedThunk(adjoint_name, bitcode, value_table)
         end
         if obj.primal isa Ptr{Nothing} && primal_name isa String
-            autodiff_cache[obj.primal] = CachedThunk(primal_name, prepost, value_table)
+            autodiff_cache[obj.primal] = CachedThunk(primal_name, bitcode, value_table)
         end
     end
     return obj

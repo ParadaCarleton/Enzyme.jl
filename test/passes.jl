@@ -332,6 +332,21 @@ end
     end
 end
 
+@testset "kept bitcode is packed" begin
+    # A session keeps the bitcode of each derivative that it compiles.
+    bitcode = codeunits(repeat("define i64 @thunk(i64 %x)", 1000))
+    packed = Enzyme.Compiler.PackedBitcode(bitcode)
+    @test Enzyme.Compiler.unpack(packed) == bitcode
+    @test length(packed.bytes) < length(bitcode) ÷ 10
+    @test isempty(Enzyme.Compiler.unpack(Enzyme.Compiler.PackedBitcode(UInt8[])))
+
+    binary = UInt8[0x42, 0x43, 0xc0, 0xde, 0x00, 0xff]
+    packed_binary = Enzyme.Compiler.PackedBitcode(binary)
+    @test Enzyme.Compiler.unpack(packed_binary) == binary
+    pop!(packed_binary.bytes)
+    @test_throws Enzyme.Compiler.ChunkCodecCore.DecodingError Enzyme.Compiler.unpack(packed_binary)
+end
+
 @testset "import_cached_autodiff!" begin
     LLVM.Context() do ctx
         # A cached thunk's bitcode carries the Julia functions it calls. Two
@@ -351,22 +366,21 @@ end
             }
             """,
         )
-        buf = convert(LLVM.MemoryBuffer, blob)
-        bitcode = String(convert(Vector{UInt8}, buf))
-        LLVM.dispose(buf)
+        bitcode = convert(Vector{UInt8}, blob)
+        LLVM.dispose(blob)
+        cached = Enzyme.Compiler.CachedThunk(
+            "thunk", Enzyme.Compiler.PackedBitcode(bitcode), Enzyme.Compiler.JuliaValueTable(),
+        )
 
         ptr = reinterpret(Ptr{Cvoid}, UInt(0x2788))
-        Enzyme.Compiler.autodiff_cache[ptr] = Enzyme.Compiler.CachedThunk("thunk", bitcode, Enzyme.Compiler.JuliaValueTable())
         # A second thunk whose entry has the same name (JuliaLang/julia#60031).
         other_ptr = reinterpret(Ptr{Cvoid}, UInt(0x4078))
-        Enzyme.Compiler.autodiff_cache[other_ptr] = Enzyme.Compiler.CachedThunk("thunk", bitcode, Enzyme.Compiler.JuliaValueTable())
-        try
-            Enzyme.@with Enzyme.Compiler.ENZYME_CONTEXT =>
-                Enzyme.Compiler.EnzymeContext(GPUCompiler.tls_world_age()) begin
-                FT = LLVM.FunctionType(LLVM.Int64Type(), [LLVM.Int64Type()])
+        Enzyme.@with Enzyme.Compiler.ENZYME_CONTEXT =>
+            Enzyme.Compiler.EnzymeContext(GPUCompiler.tls_world_age()) begin
+            FT = LLVM.FunctionType(LLVM.Int64Type(), [LLVM.Int64Type()])
 
-                first_mod = LLVM.Module("first")
-                imported = Enzyme.Compiler.import_cached_autodiff!(first_mod, ptr, FT)
+            LLVM.@dispose first_mod = LLVM.Module("first") begin
+                imported = Enzyme.Compiler.import_cached_autodiff!(first_mod, ptr, FT, cached)
                 @test !LLVM.isdeclaration(imported)
                 # Externally visible, so the modules that only declare the entry
                 # bind to this definition when everything is linked together.
@@ -374,7 +388,7 @@ end
                 @test haskey(first_mod.functions, "julia_shared")
 
                 second_mod = LLVM.Module("second")
-                declared = Enzyme.Compiler.import_cached_autodiff!(second_mod, ptr, FT)
+                declared = Enzyme.Compiler.import_cached_autodiff!(second_mod, ptr, FT, cached)
                 @test LLVM.isdeclaration(declared)
                 # The blob is not imported a second time, so nothing it carries
                 # is defined twice.
@@ -382,7 +396,7 @@ end
                 @test LLVM.name(declared) == LLVM.name(imported)
 
                 # The entry of the second thunk gets a different name.
-                other = Enzyme.Compiler.import_cached_autodiff!(first_mod, other_ptr, FT)
+                other = Enzyme.Compiler.import_cached_autodiff!(first_mod, other_ptr, FT, cached)
                 @test !LLVM.isdeclaration(other)
                 @test !LLVM.isdeclaration(imported)
                 @test LLVM.name(other) != LLVM.name(imported)
@@ -393,9 +407,6 @@ end
                 @test first_mod.functions[entry].linkage ==
                     LLVM.Linkage.Internal
             end
-        finally
-            delete!(Enzyme.Compiler.autodiff_cache, ptr)
-            delete!(Enzyme.Compiler.autodiff_cache, other_ptr)
         end
     end
 end
