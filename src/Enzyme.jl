@@ -863,6 +863,9 @@ end
 
 Same as [`autodiff`](@ref) but uses deferred compilation to support usage in GPU
 code, as well as high-order differentiation.
+
+Outside another derivative, a deferred call does not see a later change of a function that a
+custom rule calls. On the host, call [`autodiff`](@ref) there instead.
 """
 @inline function autodiff_deferred(
         mode::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, RABI, Holomorphic, ErrIfFuncWritten},
@@ -1000,6 +1003,9 @@ end
 
 Same as `autodiff(::ForwardMode, f, Activity, args...)` but uses deferred compilation to support usage in GPU
 code, as well as high-order differentiation.
+
+Outside another derivative, a deferred call does not see a later change of a function that a
+custom rule calls. On the host, call [`autodiff`](@ref) there instead.
 """
 @inline function autodiff_deferred(
         mode::ForwardMode{ReturnPrimal, RABI, ErrIfFuncWritten, RuntimeActivity, StrongZero},

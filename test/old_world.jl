@@ -120,6 +120,7 @@ function module_changed_by_compilation()
                 outer(x::Float64)::Float64 = 2 * unheld(Held(x)) + ruled(x)
                 reverse_slope(x::Float64) = only(first(autodiff(Reverse, Const(outer), Active, Active(x))))
                 forward_slope(x::Float64) = only(autodiff(Forward, Const(outer), Duplicated(x, 1.0)))
+                deferred_slope(x::Float64) = only(first(autodiff_deferred(Reverse, Const(outer), Active, Active(x))))
                 end
             )
         )
@@ -244,6 +245,16 @@ end
     Base.delete_method(which(@invokelatest(getglobal(own, :helper)), Tuple{Float64}))
     @test Base.invoke_in_world(old_world, derivative, 1.5) ≈ 2 * 2 + 2 * 1.5
     @test @invokelatest(derivative(1.5)) ≈ 2 * 2 + 5 * 1.5
+end
+
+# A deferred call that runs on the host compiles its derivative after its generator has
+# returned. The edges of that compilation are lost.
+@testset "a rule's helper changes after a deferred call on the host" begin
+    own = module_changed_by_compilation()
+    derivative = @invokelatest getglobal(own, :deferred_slope)
+    @test @invokelatest(derivative(1.5)) ≈ 2 * 2 + 2 * 1.5
+    Base.delete_method(which(@invokelatest(getglobal(own, :helper)), Tuple{Float64}))
+    @test_broken @invokelatest(derivative(1.5)) ≈ 2 * 2 + 5 * 1.5
 end
 
 # Other threads define methods all the time. A compilation takes long, so a derivative that
