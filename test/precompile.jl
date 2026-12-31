@@ -368,3 +368,48 @@ end
     @test ok
     ok && @test parse(Float64, String(take!(out))) ≈ -4.0
 end
+
+const CHANGED_LATER = """
+module EnzymePrecompileChanged
+@noinline halved(x::Float64) = x / 2
+end
+"""
+
+const STORES_RETURN_TYPE = """
+module EnzymePrecompileReturnType
+using Enzyme, EnzymePrecompileChanged
+
+caller(x::Float64) = EnzymePrecompileChanged.halved(x)
+return_type() = Enzyme.Compiler.primal_return_type(Reverse, typeof(caller), Tuple{Float64})
+precompile(return_type, ())
+end
+"""
+
+# Julia compares the edges of stored code with the methods it finds when it loads an image.
+# Before 1.12 an edge names a method alone, so a change below it goes unseen.
+@testset "a function changes before the package that stored a return type loads" begin
+    precompile_test_harness() do load_path
+        write(joinpath(load_path, "EnzymePrecompileChanged.jl"), CHANGED_LATER)
+        write(joinpath(load_path, "EnzymePrecompileReturnType.jl"), STORES_RETURN_TYPE)
+        ok, answer = run_child(
+            load_path, """
+            using Enzyme, EnzymePrecompileReturnType
+            print(EnzymePrecompileReturnType.return_type())
+            """
+        )
+        @test ok && answer == ["Float64"]
+        ok, answer = run_child(
+            load_path, """
+            using EnzymePrecompileChanged
+            @eval EnzymePrecompileChanged @noinline halved(x::Float64) = Float32(x / 2)
+            using Enzyme, EnzymePrecompileReturnType
+            print(EnzymePrecompileReturnType.return_type())
+            """
+        )
+        if VERSION >= v"1.12-"
+            @test ok && answer == ["Float32"]
+        else
+            @test_broken ok && answer == ["Float32"]
+        end
+    end
+end
