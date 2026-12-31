@@ -39,6 +39,59 @@ end
 outer(x) = (2x + 1) * x
 changed_outer(x) = (5x + 1) * x
 
+"""
+A new module whose functions a test changes while their derivatives compile. Each of
+`innermost`, `helper` and `outer` has a special method that gives 2x and a general one that
+gives 5x, so to delete the special one changes the function.
+
+Enzyme asks the hook `inactive_type` about the type `Held` while it differentiates `outer`. The
+hook deletes the method in `DELETED`, which stands in for a change on another thread.
+"""
+function module_changed_by_compilation()
+    COUNT[] += 1
+    return Core.eval(
+        @__MODULE__, Expr(
+            :toplevel, :(
+                module $(Symbol(:Fresh, COUNT[]))
+                using Enzyme
+                using Enzyme: EnzymeRules
+                const DELETED = Ref{Union{Nothing, Method}}(nothing)
+                struct Held
+                    level::Float64
+                end
+                function EnzymeRules.inactive_type(::Type{Held})
+                    method = DELETED[]
+                    DELETED[] = nothing
+                    method === nothing || Base.delete_method(method)
+                    return false
+                end
+                unrelated(x::Real)::Float64 = 5x
+                unrelated(x::Float64)::Float64 = 2x
+                @noinline innermost(x::Real)::Float64 = 5x
+                @noinline innermost(x::Float64)::Float64 = 2x
+                @noinline unheld(held::Held)::Float64 = innermost(held.level)
+                # Its rule says that the slope is `helper(x)`, whatever the function gives.
+                @noinline ruled(x::Float64)::Float64 = x
+                @noinline helper(x::Real)::Float64 = 5x
+                @noinline helper(x::Float64)::Float64 = 2x
+                @noinline function EnzymeRules.augmented_primal(config, ::Const{typeof(ruled)}, ::Type{<:Active}, x::Active)
+                    return EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? ruled(x.val) : nothing, nothing, nothing)
+                end
+                @noinline EnzymeRules.reverse(config, ::Const{typeof(ruled)}, d::Active, tape, x::Active) = (helper(x.val) * d.val,)
+                @noinline function EnzymeRules.forward(config, ::Const{typeof(ruled)}, ::Type{<:Any}, x::Duplicated)
+                    slope = helper(x.val) * x.dval
+                    return EnzymeRules.needs_primal(config) ? Duplicated(ruled(x.val), slope) : slope
+                end
+                outer(x::Real)::Float64 = 5 * unheld(Held(x)) + ruled(x)
+                outer(x::Float64)::Float64 = 2 * unheld(Held(x)) + ruled(x)
+                reverse_slope(x::Float64) = only(first(autodiff(Reverse, Const(outer), Active, Active(x))))
+                forward_slope(x::Float64) = only(autodiff(Forward, Const(outer), Duplicated(x, 1.0)))
+                end
+            )
+        )
+    )
+end
+
 # What each way gives before the change and after it, at 1.5.
 const WAYS = (;
     reverse_level = (outer(1.5), changed_outer(1.5)),
@@ -122,6 +175,41 @@ end
     Core.eval(own, change)
     @test old_world in worlds()
     @test last(worlds()) == before_change
+end
+
+# The slope at 1.5 is 2 * 2 + 2 * 1.5, from `outer`, `innermost` and `helper`.
+@testset "$name changes while the derivative compiles: $way" for way in (:reverse_slope, :forward_slope), (name, after) in (
+        :outer => 5 * 2 + 2 * 1.5, :innermost => 2 * 5 + 2 * 1.5, :helper => 2 * 2 + 5 * 1.5,
+    )
+    own = module_changed_by_compilation()
+    derivative = @invokelatest getglobal(own, way)
+    own.DELETED[] = which(@invokelatest(getglobal(own, name)), Tuple{Float64})
+    old_world = Base.get_world_counter()
+    @test Base.invoke_in_world(old_world, derivative, 1.5) ≈ 2 * 2 + 2 * 1.5
+    @test own.DELETED[] === nothing
+    @test Base.get_world_counter() == old_world + 1
+    @test @invokelatest(derivative(1.5)) ≈ after
+    @test Base.invoke_in_world(old_world, derivative, 1.5) ≈ 2 * 2 + 2 * 1.5
+end
+
+@testset "a rule's helper changes before the derivative compiles in an old world: $way" for way in (:reverse_slope, :forward_slope)
+    own = module_changed_by_compilation()
+    derivative = @invokelatest getglobal(own, way)
+    old_world = Base.get_world_counter()
+    Base.delete_method(which(@invokelatest(getglobal(own, :helper)), Tuple{Float64}))
+    @test Base.invoke_in_world(old_world, derivative, 1.5) ≈ 2 * 2 + 2 * 1.5
+    @test @invokelatest(derivative(1.5)) ≈ 2 * 2 + 5 * 1.5
+end
+
+# Other threads define methods all the time. A compilation takes long, so a derivative that
+# ended with each of them would compile again and again.
+@testset "an unrelated change while the derivative compiles does not end it" begin
+    own = module_changed_by_compilation()
+    derivative = @invokelatest getglobal(own, :reverse_slope)
+    own.DELETED[] = which(@invokelatest(getglobal(own, :unrelated)), Tuple{Float64})
+    @test @invokelatest(derivative(1.5)) ≈ 2 * 2 + 2 * 1.5
+    @test own.DELETED[] === nothing
+    @test length(open_thunks(@invokelatest(getglobal(own, :outer)))) == 1
 end
 
 end # module OldWorldTests

@@ -23,6 +23,12 @@ if filter_tests!(testsuite, args)
     delete!(testsuite, "amdgpu")
     delete!(testsuite, "common")
 
+    # On Julia 1.10 a derivative that is compiled already does not follow a change of the
+    # functions that it calls, and before Julia 1.12 nothing names the native code of a rule.
+    if VERSION < v"1.12-"
+        delete!(testsuite, "old_world")
+    end
+
     # Skipped until https://github.com/EnzymeAD/Enzyme.jl/issues/2620 is fixed.
     if Sys.iswindows()
         delete!(testsuite, "ext/specialfunctions")

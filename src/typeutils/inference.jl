@@ -44,7 +44,8 @@ end
     bound_by_primal!(mode, ft, tt, world, instances, min_world, max_world)
 
 Narrow the worlds of what a generator made in `world` from the call of `ft` with `tt` and from
-the code of `instances`. Call it once the result is made.
+the code of `instances`. Those are its edges: the methods that Enzyme inferred itself, and since
+Julia 1.12 the native code of the rules that the result calls. Call it once the result is made.
 
 A function may change while the generator runs. The edges of the result are stored only after
 the generator returns, so they do not report that change. So this looks the call up again, and
@@ -68,7 +69,12 @@ function bound_by_primal!(
     max_world[] = min(max_world[], hi[])
     interp = primal_interp_world(mode, world)
     for instance in instances
-        instance isa Core.MethodInstance && bound_by_code!(interp, instance, min_world, max_world)
+        if instance isa Core.MethodInstance
+            bound_by_code!(interp, instance, min_world, max_world)
+        elseif instance isa Core.CodeInstance
+            min_world[] = max(min_world[], instance.min_world)
+            max_world[] = min(max_world[], instance.max_world)
+        end
     end
     return nothing
 end
