@@ -217,6 +217,18 @@ function runtime_pfor_rev(
     return nothing
 end
 
+"""
+    depend_on_body!(enzyme_ctx, body, edges)
+
+Hand on to the compilation in progress what the derivative of a loop's body depends on. It was
+compiled on its own, from the method instance `body`, with these `edges`.
+"""
+function depend_on_body!(enzyme_ctx::EnzymeContext, body::Core.MethodInstance, edges::Vector{Any})
+    push!(enzyme_ctx.edges, body)
+    append!(enzyme_ctx.edges, edges)
+    return nothing
+end
+
 @inline function threadsfor_common(orig, gutils, B, mode, enzyme_ctx, tape = nothing)
 
     mod = orig.parent.parent.parent
@@ -349,6 +361,7 @@ end
             )
 
             cmod, edges, fwdmodenm, _, _, _, value_table = _thunk(ejob, false) #=postopt=#
+            depend_on_body!(enzyme_ctx, mi2, edges)
 
             merge_julia_value_table!(enzyme_ctx, cmod, value_table)
             LLVM.link!(mod, cmod)
@@ -410,6 +423,7 @@ end
             )
 
             cmod, edges, adjointnm, augfwdnm, TapeType, _, value_table = _thunk(ejob, false) #=postopt=#
+            depend_on_body!(enzyme_ctx, mi2, edges)
 
             merge_julia_value_table!(enzyme_ctx, cmod, value_table)
             LLVM.link!(mod, cmod)

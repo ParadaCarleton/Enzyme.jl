@@ -19,6 +19,7 @@ function fresh_module()
             :toplevel, :(
                 module $(Symbol(:Fresh, COUNT[]))
                 using Enzyme
+                using Enzyme: EnzymeRules
                 @noinline innermost(x::Float64)::Float64 = 2x
                 @noinline middle(x::Float64)::Float64 = innermost(x) + 1
                 outer(x::Float64)::Float64 = middle(x) * x
@@ -30,6 +31,39 @@ function fresh_module()
                 end
                 nested_slope(x::Float64) = only(first(autodiff_deferred(Reverse, Const(outer), Active, Active(x))))
                 second_slope(x::Float64) = only(autodiff(Forward, Const(nested_slope), Duplicated(x, 1.0)))
+                function threaded!(results::Vector{Float64}, inputs::Vector{Float64})
+                    Threads.@threads for i in eachindex(inputs)
+                        results[i] = outer(inputs[i])
+                    end
+                    return nothing
+                end
+                function threaded_reverse_slope(x::Float64)
+                    slopes = [0.0]
+                    autodiff(Reverse, Const(threaded!), Const, Duplicated([0.0], [1.0]), Duplicated([x], slopes))
+                    return only(slopes)
+                end
+                function threaded_forward_slope(x::Float64)
+                    slopes = [0.0]
+                    autodiff(Forward, Const(threaded!), Const, Duplicated([0.0], slopes), Duplicated([x], [1.0]))
+                    return only(slopes)
+                end
+                # Its rule says that the slope is `innermost(x)`.
+                @noinline ruled(x::Float64)::Float64 = x
+                function EnzymeRules.augmented_primal(config, ::Const{typeof(ruled)}, ::Type{<:Active}, x::Active)
+                    return EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? ruled(x.val) : nothing, nothing, nothing)
+                end
+                EnzymeRules.reverse(config, ::Const{typeof(ruled)}, d::Active, tape, x::Active) = (innermost(x.val) * d.val,)
+                function threaded_ruled!(results::Vector{Float64}, inputs::Vector{Float64})
+                    Threads.@threads for i in eachindex(inputs)
+                        results[i] = ruled(inputs[i])
+                    end
+                    return nothing
+                end
+                function threaded_rule_slope(x::Float64)
+                    slopes = [0.0]
+                    autodiff(Reverse, Const(threaded_ruled!), Const, Duplicated([0.0], [1.0]), Duplicated([x], slopes))
+                    return only(slopes)
+                end
                 end
             )
         )
@@ -99,6 +133,9 @@ const WAYS = (;
     split_level = (outer(1.5), changed_outer(1.5)),
     nested_slope = (4 * 1.5 + 1, 10 * 1.5 + 1),
     second_slope = (4.0, 10.0),
+    threaded_reverse_slope = (4 * 1.5 + 1, 10 * 1.5 + 1),
+    threaded_forward_slope = (4 * 1.5 + 1, 10 * 1.5 + 1),
+    threaded_rule_slope = (2 * 1.5, 5 * 1.5),
 )
 
 """The code instances of the thunks for `f` that hold in the newest world."""
@@ -121,6 +158,14 @@ end
     @test @invokelatest(derivative(1.5)) ≈ after
     # The old code still serves the old world.
     @test Base.invoke_in_world(old_world, derivative, 1.5) ≈ before
+end
+
+@testset "a change ends a derivative: $way" for (way, (before, after)) in pairs(WAYS)
+    own = fresh_module()
+    derivative = @invokelatest getglobal(own, way)
+    @test @invokelatest(derivative(1.5)) ≈ before
+    Core.eval(own, CHANGED)
+    @test @invokelatest(derivative(1.5)) ≈ after
 end
 
 @testset "a return type inferred in an old world" begin
