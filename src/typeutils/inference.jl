@@ -17,6 +17,29 @@ function return_type(interp::Core.Compiler.AbstractInterpreter, mi::Core.MethodI
     return Enzyme._invoke_current_world(_return_type_impl, interp, mi)::Type
 end
 
+"""
+    bound_by_code!(interp, mi, min_world, max_world)
+
+Narrow the worlds to those that the code `interp` inferred for `mi` in its world holds in.
+
+A generator that bakes in what it derived from that code (a derivative, a return type) has
+to bound its result with them ([`bound_worlds!`](@ref)). The lookup of `mi` alone does not
+do: the generator may run in a world that is no longer the newest one, for a task that
+started before a function that `mi` calls was changed. The change is then in the past, so no
+edge reports it, and Julia would use the result in the newest world. Inference knows of the
+change, and ends the code of `mi` there.
+"""
+function bound_by_code!(
+        interp::Core.Compiler.AbstractInterpreter, mi::Core.MethodInstance,
+        min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt}
+    )
+    code = Core.Compiler.get(Core.Compiler.code_cache(interp), mi, nothing)
+    code isa Core.CodeInstance || return nothing
+    min_world[] = max(min_world[], code.min_world)
+    max_world[] = min(max_world[], code.max_world)
+    return nothing
+end
+
 function primal_interp_world(
         @nospecialize(::ReverseMode),
         world::UInt
@@ -121,6 +144,7 @@ function primal_return_type_generator(world::UInt, source, self, @nospecialize(m
     mi === nothing && return stub(world, source, :(throw(MethodError(ft, tt, $world))))
 
     result = primal_return_type_world(mode, world, mi)
+    bound_by_code!(primal_interp_world(mode, world), mi, min_world, max_world)
     code = Any[Core.Compiler.ReturnNode(result)]
     # create an empty CodeInfo to return the result
     ci = create_fresh_codeinfo(primal_return_type, source, world, slotnames, code)

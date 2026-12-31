@@ -1,0 +1,101 @@
+module OldWorldTests
+
+using Enzyme
+using Test
+
+const COUNT = Ref(0)
+
+# The function that a test changes, and what it changes it to: 2x becomes 5x.
+const CHANGED = :(@noinline innermost(x::Float64)::Float64 = 5x)
+
+"""
+A new module, none of whose functions is compiled: a function `outer` that calls the one a
+test changes through another one, and each way to differentiate it.
+"""
+function fresh_module()
+    COUNT[] += 1
+    return Core.eval(
+        @__MODULE__, Expr(
+            :toplevel, :(
+                module $(Symbol(:Fresh, COUNT[]))
+                using Enzyme
+                @noinline innermost(x::Float64)::Float64 = 2x
+                @noinline middle(x::Float64)::Float64 = innermost(x) + 1
+                outer(x::Float64)::Float64 = middle(x) * x
+                reverse_level(x::Float64) = last(autodiff(ReverseWithPrimal, Const(outer), Active, Active(x)))
+                forward_level(x::Float64) = last(autodiff(ForwardWithPrimal, Const(outer), Duplicated(x, 1.0)))
+                function split_level(x::Float64)
+                    forward, _ = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(outer)}, Active, Active{Float64})
+                    return forward(Const(outer), Active(x))[2]
+                end
+                nested_slope(x::Float64) = only(first(autodiff_deferred(Reverse, Const(outer), Active, Active(x))))
+                second_slope(x::Float64) = only(autodiff(Forward, Const(nested_slope), Duplicated(x, 1.0)))
+                end
+            )
+        )
+    )
+end
+
+outer(x) = (2x + 1) * x
+changed_outer(x) = (5x + 1) * x
+
+# What each way gives before the change and after it, at 1.5.
+const WAYS = (;
+    reverse_level = (outer(1.5), changed_outer(1.5)),
+    forward_level = (outer(1.5), changed_outer(1.5)),
+    split_level = (outer(1.5), changed_outer(1.5)),
+    nested_slope = (4 * 1.5 + 1, 10 * 1.5 + 1),
+    second_slope = (4.0, 10.0),
+)
+
+"""The code instances of the thunks for `f` that hold in the newest world."""
+function open_thunks(f)
+    return [
+        ci for method in methods(Enzyme.Compiler.thunk) for mi in Base.specializations(method)
+            if mi !== nothing && occursin(string(typeof(f)), string(mi.specTypes))
+            for ci in (isdefined(mi, :cache) ? (mi.cache,) : ()) if ci.max_world == typemax(UInt)
+    ]
+end
+
+# A task keeps the world it started in. When a function changes meanwhile, the task may still
+# be the first one to need a derivative of the old code.
+@testset "a derivative compiled in an old world: $way" for (way, (before, after)) in pairs(WAYS)
+    own = fresh_module()
+    derivative = @invokelatest getglobal(own, way)
+    old_world = Base.get_world_counter()
+    Core.eval(own, CHANGED)
+    @test Base.invoke_in_world(old_world, derivative, 1.5) ≈ before
+    @test @invokelatest(derivative(1.5)) ≈ after
+    # The old code still serves the old world.
+    @test Base.invoke_in_world(old_world, derivative, 1.5) ≈ before
+end
+
+@testset "a return type inferred in an old world" begin
+    own = fresh_module()
+    Core.eval(own, :(untyped(x) = innermost(x)))
+    g = @invokelatest getglobal(own, :untyped)
+    return_type(world) = Base.invoke_in_world(world, Enzyme.Compiler.primal_return_type, Reverse, typeof(g), Tuple{Float64})
+    old_world = Base.get_world_counter()
+    Core.eval(own, :(@noinline innermost(x::Float64)::Float32 = 5x))
+    @test return_type(old_world) === Float64
+    @test return_type(Base.get_world_counter()) === Float32
+end
+
+# Most old worlds differ from the newest one by unrelated methods alone.
+@testset "an old world without a change of the code shares its derivative" begin
+    own = fresh_module()
+    derivative = @invokelatest getglobal(own, :reverse_level)
+    f = @invokelatest getglobal(own, :outer)
+    old_world = Base.get_world_counter()
+    Core.eval(own, :(unrelated() = 1))
+    @test Base.invoke_in_world(old_world, derivative, 1.5) ≈ outer(1.5)
+    @test length(open_thunks(f)) == 1
+    compiled = only(open_thunks(f))
+    @test @invokelatest(derivative(1.5)) ≈ outer(1.5)
+    @test only(open_thunks(f)) === compiled
+    # A later change is still followed.
+    Core.eval(own, CHANGED)
+    @test @invokelatest(derivative(1.5)) ≈ changed_outer(1.5)
+end
+
+end # module OldWorldTests
