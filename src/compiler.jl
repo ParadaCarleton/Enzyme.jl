@@ -9075,10 +9075,7 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
     ci = create_fresh_codeinfo(thunk, source, world, slotnames, code)
 
     # So far the edges are the primal and the functions whose code was linked in.
-    interp = primal_interp_world(Mode == API.DEM_ForwardMode ? Forward : Reverse, world)
-    for edge in edges
-        edge isa Core.MethodInstance && bound_by_code!(interp, edge, min_world, max_world)
-    end
+    bound_by_primal!(Mode == API.DEM_ForwardMode ? Forward : Reverse, ft, primal_tt, world, edges, min_world, max_world)
     add_compilation_edges!(edges, Mode, world, min_world, max_world)
     add_activity_edges!(edges, activity_deps, world, min_world, max_world)
     ci.edges = edges
@@ -9248,8 +9245,8 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
     # job may serve only the worlds that the primal's code holds in, which inference knows.
     primal_mode = Mode == API.DEM_ForwardMode ? Forward : Reverse
     primal_return_type_world(primal_mode, world, mi)
-    bound_by_code!(primal_interp_world(primal_mode, world), mi, min_world, max_world)
     edges = Any[mi]
+    bound_by_primal!(primal_mode, ft, primal_tt, world, edges, min_world, max_world)
     add_compilation_edges!(edges, Mode, world, min_world, max_world)
     add_activity_edges!(edges, activity_deps, world, min_world, max_world)
     ci.edges = edges

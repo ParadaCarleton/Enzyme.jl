@@ -40,6 +40,39 @@ function bound_by_code!(
     return nothing
 end
 
+"""
+    bound_by_primal!(mode, ft, tt, world, instances, min_world, max_world)
+
+Narrow the worlds of what a generator made in `world` from the call of `ft` with `tt` and from
+the code of `instances`. Call it once the result is made.
+
+A function may change while the generator runs. The edges of the result are stored only after
+the generator returns, so they do not report that change. So this looks the call up again, and
+reads the worlds of the code again (`bound_by_code!`).
+
+A change can also come between these answers and the storing of the edges. So the result is
+said to hold up to the newest world from before the answers, and no further. Inference lifts
+that bound when it stores the edges, if no newer world has come. That needs a Julia whose
+inference knows the newest world inside a generator. Any other gives `typemax` here, and does
+not lift a bound either.
+"""
+function bound_by_primal!(
+        @nospecialize(mode::Mode), @nospecialize(ft::Type), @nospecialize(tt::Type), world::UInt, instances::Vector{Any},
+        min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt}
+    )
+    max_world[] = min(max_world[], Core.Compiler.get_world_counter())
+    lo = Ref{UInt}(typemin(UInt))
+    hi = Ref{UInt}(typemax(UInt))
+    my_methodinstance(mode, ft, tt, world, lo, hi)
+    min_world[] = max(min_world[], lo[])
+    max_world[] = min(max_world[], hi[])
+    interp = primal_interp_world(mode, world)
+    for instance in instances
+        instance isa Core.MethodInstance && bound_by_code!(interp, instance, min_world, max_world)
+    end
+    return nothing
+end
+
 function primal_interp_world(
         @nospecialize(::ReverseMode),
         world::UInt
@@ -144,7 +177,7 @@ function primal_return_type_generator(world::UInt, source, self, @nospecialize(m
     mi === nothing && return stub(world, source, :(throw(MethodError(ft, tt, $world))))
 
     result = primal_return_type_world(mode, world, mi)
-    bound_by_code!(primal_interp_world(mode, world), mi, min_world, max_world)
+    bound_by_primal!(mode, ft, tt, world, Any[mi], min_world, max_world)
     code = Any[Core.Compiler.ReturnNode(result)]
     # create an empty CodeInfo to return the result
     ci = create_fresh_codeinfo(primal_return_type, source, world, slotnames, code)

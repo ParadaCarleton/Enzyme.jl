@@ -98,4 +98,30 @@ end
     @test @invokelatest(derivative(1.5)) ≈ changed_outer(1.5)
 end
 
+# A function may also change on another thread while its derivative compiles. So a generator
+# checks once more when its result is made.
+@testset "$name changes before the generator returns" for (name, change) in (
+        :innermost => CHANGED,
+        :middle => :(@noinline middle(x::Float64)::Float64 = innermost(x) + 7),
+        :outer => :(outer(x::Float64)::Float64 = 3 * middle(x)),
+    )
+    own = fresh_module()
+    f = @invokelatest getglobal(own, :outer)
+    old_world = Base.get_world_counter()
+    mi = Enzyme.my_methodinstance(Reverse, typeof(f), Tuple{Float64}, old_world)
+    Enzyme.Compiler.primal_return_type_world(Reverse, old_world, mi)
+    function worlds()
+        min_world, max_world = Ref(typemin(UInt)), Ref(typemax(UInt))
+        Enzyme.Compiler.bound_by_primal!(Reverse, typeof(f), Tuple{Float64}, old_world, Any[mi], min_world, max_world)
+        return min_world[]:max_world[]
+    end
+    Core.eval(own, :(unrelated() = 1))
+    @test old_world in worlds()
+    @test Base.get_world_counter() in worlds()
+    before_change = Base.get_world_counter()
+    Core.eval(own, change)
+    @test old_world in worlds()
+    @test last(worlds()) == before_change
+end
+
 end # module OldWorldTests
