@@ -131,7 +131,14 @@ function primal_return_type_generator(world::UInt, source, self, @nospecialize(m
     #      JuliaLang/julia#34962 which demonstrates we also need to "call" the kernel.
     #      invoking `code_llvm` also does the necessary codegen, as does calling the
     #      underlying C methods -- which GPUCompiler does, so everything Just Works.
-    add_edge!(ci.edges, mi)
+    # Since Julia 1.12 the edge can be the inferred code itself. When a package image loads,
+    # Julia then also checks the functions below `mi`.
+    code = Core.Compiler.get(Core.Compiler.code_cache(primal_interp_world(mode, world)), mi, nothing)
+    if VERSION >= v"1.12-" && code isa Core.CodeInstance
+        push!(ci.edges, code)
+    else
+        add_edge!(ci.edges, mi)
+    end
 
     return ci
 end
