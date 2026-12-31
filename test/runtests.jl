@@ -12,6 +12,11 @@ testsuite["threads/2"] = :(include($(joinpath(@__DIR__, "threads.jl"))))
 for (k, _) in testsuite
     startswith(k, "integration/") && delete!(testsuite, k)
 end
+# An edge reports the changes that come after it is stored. Only a Julia with this function
+# looks for a change from before that, as when a function is edited while Enzyme compiles.
+if !isdefined(Core.Compiler, :last_world_of_edges)
+    delete!(testsuite, "old_world")
+end
 
 # Parse arguments
 args = parse_args(ARGS)

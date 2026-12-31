@@ -453,6 +453,22 @@ function lower_generated_body(mod::Module, stub::Core.GeneratedFunctionStub, wor
     end
 end
 
+"""
+    missing_method_code(mod, stub, world, source, ft, tt)
+
+The code that a generator returns when the call of `ft` with `tt` has no method in `world`: it
+throws the `MethodError`, until the call gets a method.
+"""
+function missing_method_code(mod::Module, stub::Core.GeneratedFunctionStub, world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(ft::Type), @nospecialize(tt::Type))
+    ci = lower_generated_body(mod, stub, world, source, :(throw(MethodError($ft, $tt, $world))))
+    min_world = Ref{UInt}(typemin(UInt))
+    max_world = Ref{UInt}(typemax(UInt))
+    edges = ci.edges === nothing ? Any[] : Any[ci.edges...]
+    add_method_set_edge!(edges, Tuple{ft, tt.parameters...}, world, min_world, max_world)
+    ci.edges = edges
+    return bound_worlds!(ci, min_world, max_world)
+end
+
 @inline function my_methodinstance(@nospecialize(method_table::Union{Core.Compiler.MethodTableView, Nothing}), @nospecialize(ft::Type), @nospecialize(tt::Type), world::UInt, min_world::Union{Nothing, Base.RefValue{UInt}} = nothing, max_world::Union{Nothing, Base.RefValue{UInt}} = nothing)::Union{Core.MethodInstance, Nothing}
 
     if min_world === nothing
@@ -510,7 +526,7 @@ function methodinstance_generator(world::UInt, source, self, @nospecialize(mode:
     max_world = Ref{UInt}(typemax(UInt))
     mi = my_methodinstance(mode.instance, ft, tt, world, min_world, max_world)
 
-    mi === nothing && return stub(world, source, :(throw(MethodError(ft, tt, $world))))
+    mi === nothing && return missing_method_code(@__MODULE__, stub, world, source, ft, tt)
 
     code = Any[Core.Compiler.ReturnNode(mi)]
 
