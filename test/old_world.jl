@@ -30,6 +30,8 @@ function fresh_module()
                     return forward(Const(outer), Active(x))[2]
                 end
                 nested_slope(x::Float64) = only(first(autodiff_deferred(Reverse, Const(outer), Active, Active(x))))
+                # Names its return type, so Enzyme does not ask inference for it.
+                named_type_slope(x::Float64) = only(autodiff_deferred(Forward, Const(outer), Duplicated{Float64}, Duplicated(x, 1.0)))
                 second_slope(x::Float64) = only(autodiff(Forward, Const(nested_slope), Duplicated(x, 1.0)))
                 function threaded!(results::Vector{Float64}, inputs::Vector{Float64})
                     Threads.@threads for i in eachindex(inputs)
@@ -133,16 +135,17 @@ const WAYS = (;
     forward_level = (outer(1.5), changed_outer(1.5)),
     split_level = (outer(1.5), changed_outer(1.5)),
     nested_slope = (4 * 1.5 + 1, 10 * 1.5 + 1),
+    named_type_slope = (4 * 1.5 + 1, 10 * 1.5 + 1),
     second_slope = (4.0, 10.0),
     threaded_reverse_slope = (4 * 1.5 + 1, 10 * 1.5 + 1),
     threaded_forward_slope = (4 * 1.5 + 1, 10 * 1.5 + 1),
     threaded_rule_slope = (2 * 1.5, 5 * 1.5),
 )
 
-"""The code instances of the thunks for `f` that hold in the newest world."""
-function open_thunks(f)
+"""The code instances of the thunks for `f`, or of another function that Enzyme generates, that hold in the newest world."""
+function open_thunks(f, generated = Enzyme.Compiler.thunk)
     return [
-        ci for method in methods(Enzyme.Compiler.thunk) for mi in Base.specializations(method)
+        ci for method in methods(generated) for mi in Base.specializations(method)
             if mi !== nothing && occursin(string(typeof(f)), string(mi.specTypes))
             for ci in (isdefined(mi, :cache) ? (mi.cache,) : ()) if ci.max_world == typemax(UInt)
     ]
@@ -181,48 +184,73 @@ end
 end
 
 # Most old worlds differ from the newest one by unrelated methods alone.
-@testset "an old world without a change of the code shares its derivative" begin
+@testset "an old world without a change of the code shares its derivative: $way" for (way, generated) in (
+        :reverse_level => Enzyme.Compiler.thunk, :nested_slope => Enzyme.Compiler.deferred_id_codegen, :return_type => Enzyme.Compiler.primal_return_type,
+    )
+    own = fresh_module()
+    Core.eval(own, :(return_type(x) = Enzyme.Compiler.primal_return_type(Reverse, typeof(outer), Tuple{typeof(x)}) === Float64))
+    derivative = @invokelatest getglobal(own, way)
+    f = @invokelatest getglobal(own, :outer)
+    before, after = way === :return_type ? (true, false) : WAYS[way]
+    old_world = Base.get_world_counter()
+    Core.eval(own, :(unrelated() = 1))
+    @test Base.invoke_in_world(old_world, derivative, 1.5) ≈ before
+    @test length(open_thunks(f, generated)) == 1
+    compiled = only(open_thunks(f, generated))
+    @test @invokelatest(derivative(1.5)) ≈ before
+    @test only(open_thunks(f, generated)) === compiled
+    # A later change is still followed.
+    Core.eval(own, way === :return_type ? :(outer(x::Float64)::Float32 = 5x) : CHANGED)
+    @test @invokelatest(derivative(1.5)) ≈ after
+end
+
+# A caller of a derivative ends in the old world only if the derivative does.
+@testset "the caller of a derivative is shared too" begin
     own = fresh_module()
     derivative = @invokelatest getglobal(own, :reverse_level)
-    f = @invokelatest getglobal(own, :outer)
     old_world = Base.get_world_counter()
     Core.eval(own, :(unrelated() = 1))
     @test Base.invoke_in_world(old_world, derivative, 1.5) ≈ outer(1.5)
-    @test length(open_thunks(f)) == 1
-    compiled = only(open_thunks(f))
-    @test @invokelatest(derivative(1.5)) ≈ outer(1.5)
-    @test only(open_thunks(f)) === compiled
-    # A later change is still followed.
-    Core.eval(own, CHANGED)
-    @test @invokelatest(derivative(1.5)) ≈ changed_outer(1.5)
+    @test Base.method_instance(derivative, (Float64,)).cache.max_world == typemax(UInt)
 end
 
-# A function may also change on another thread while its derivative compiles. So a generator
-# checks once more when its result is made.
-@testset "$name changes before the generator returns" for (name, change) in (
-        :innermost => CHANGED,
-        :middle => :(@noinline middle(x::Float64)::Float64 = innermost(x) + 7),
-        :outer => :(outer(x::Float64)::Float64 = 3 * middle(x)),
-    )
+# The compiler puts `outer` into the body of the loop, so that body alone depends on it.
+@testset "a function inside the body of a threaded loop changes: $way" for way in (:threaded_reverse_slope, :threaded_forward_slope)
     own = fresh_module()
-    f = @invokelatest getglobal(own, :outer)
-    old_world = Base.get_world_counter()
-    mi = Enzyme.my_methodinstance(Reverse, typeof(f), Tuple{Float64}, old_world)
-    Enzyme.Compiler.primal_return_type_world(Reverse, old_world, mi)
-    function worlds()
-        min_world, max_world = Ref(typemin(UInt)), Ref(typemax(UInt))
-        Enzyme.Compiler.bound_by_primal!(Reverse, typeof(f), Tuple{Float64}, old_world, Any[mi], min_world, max_world)
-        return min_world[]:max_world[]
-    end
-    Core.eval(own, :(unrelated() = 1))
-    @test old_world in worlds()
-    @test Base.get_world_counter() in worlds()
-    before_change = Base.get_world_counter()
-    Core.eval(own, change)
-    @test old_world in worlds()
-    @test last(worlds()) == before_change
+    derivative = @invokelatest getglobal(own, way)
+    @test @invokelatest(derivative(1.5)) ≈ 4 * 1.5 + 1
+    Core.eval(own, :(outer(x::Float64)::Float64 = 3 * middle(x)))
+    @test @invokelatest(derivative(1.5)) ≈ 3 * 2
 end
 
+@testset "a function gets its method after a call: $way" for (way, answer) in (
+        :slope => 2.0, :deferred => 2.0, :return_type => Float64, :instance => :empty,
+    ), old_first in (false, true)
+    own = fresh_module()
+    Core.eval(
+        own, quote
+            function empty end
+            slope(x) = only(first(autodiff(Reverse, Const(empty), Active, Active(x))))
+            deferred(x) = only(first(autodiff_deferred(Reverse, Const(empty), Active, Active(x))))
+            return_type(x) = Enzyme.Compiler.primal_return_type(Reverse, typeof(empty), Tuple{typeof(x)})
+            instance(x) = Enzyme.my_methodinstance(Reverse, typeof(empty), Tuple{typeof(x)}).def.name
+        end
+    )
+    call = @invokelatest getglobal(own, way)
+    old_world = Base.get_world_counter()
+    old_first && Core.eval(own, :(empty(x::Float64) = 2x))
+    @test_throws MethodError Base.invoke_in_world(old_world, call, 1.5)
+    old_first || Core.eval(own, :(empty(x::Float64) = 2x))
+    @test @invokelatest(call(1.5)) == answer
+end
+
+@testset "a deferred call of a constant function says so" begin
+    own = fresh_module()
+    Core.eval(own, :(constant(x) = 1; deferred(x) = autodiff_deferred(Reverse, Const(constant), Active, Active(x))))
+    @test_throws "guaranteed to be constant" @invokelatest(getglobal(own, :deferred)(1.5))
+end
+
+# A function may also change on another thread while its derivative compiles.
 # The slope at 1.5 is 2 * 2 + 2 * 1.5, from `outer`, `innermost` and `helper`.
 @testset "$name changes while the derivative compiles: $way" for way in (:reverse_slope, :forward_slope), (name, after) in (
         :outer => 5 * 2 + 2 * 1.5, :innermost => 2 * 5 + 2 * 1.5, :helper => 2 * 2 + 5 * 1.5,

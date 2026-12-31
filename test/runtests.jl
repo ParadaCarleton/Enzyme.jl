@@ -23,9 +23,9 @@ if filter_tests!(testsuite, args)
     delete!(testsuite, "amdgpu")
     delete!(testsuite, "common")
 
-    # On Julia 1.10 a derivative that is compiled already does not follow a change of the
-    # functions that it calls, and before Julia 1.12 nothing names the native code of a rule.
-    if VERSION < v"1.12-"
+    # An edge reports the changes that come after it is stored. Only a Julia with this function
+    # looks for a change from before that, as when a function is edited while Enzyme compiles.
+    if !isdefined(Core.Compiler, :last_world_of_edges)
         delete!(testsuite, "old_world")
     end
 

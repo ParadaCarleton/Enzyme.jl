@@ -17,68 +17,6 @@ function return_type(interp::Core.Compiler.AbstractInterpreter, mi::Core.MethodI
     return Enzyme._invoke_current_world(_return_type_impl, interp, mi)::Type
 end
 
-"""
-    bound_by_code!(interp, mi, min_world, max_world)
-
-Narrow the worlds to those that the code `interp` inferred for `mi` in its world holds in.
-
-A generator that bakes in what it derived from that code (a derivative, a return type) has
-to bound its result with them ([`bound_worlds!`](@ref)). The lookup of `mi` alone does not
-do: the generator may run in a world that is no longer the newest one, for a task that
-started before a function that `mi` calls was changed. The change is then in the past, so no
-edge reports it, and Julia would use the result in the newest world. Inference knows of the
-change, and ends the code of `mi` there.
-"""
-function bound_by_code!(
-        interp::Core.Compiler.AbstractInterpreter, mi::Core.MethodInstance,
-        min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt}
-    )
-    code = Core.Compiler.get(Core.Compiler.code_cache(interp), mi, nothing)
-    code isa Core.CodeInstance || return nothing
-    min_world[] = max(min_world[], code.min_world)
-    max_world[] = min(max_world[], code.max_world)
-    return nothing
-end
-
-"""
-    bound_by_primal!(mode, ft, tt, world, instances, min_world, max_world)
-
-Narrow the worlds of what a generator made in `world` from the call of `ft` with `tt` and from
-the code of `instances`. Those are its edges: the methods that Enzyme inferred itself, and since
-Julia 1.12 the native code of the rules that the result calls. Call it once the result is made.
-
-A function may change while the generator runs. The edges of the result are stored only after
-the generator returns, so they do not report that change. So this looks the call up again, and
-reads the worlds of the code again (`bound_by_code!`).
-
-A change can also come between these answers and the storing of the edges. So the result is
-said to hold up to the newest world from before the answers, and no further. Inference lifts
-that bound when it stores the edges, if no newer world has come. That needs a Julia whose
-inference knows the newest world inside a generator. Any other gives `typemax` here, and does
-not lift a bound either.
-"""
-function bound_by_primal!(
-        @nospecialize(mode::Mode), @nospecialize(ft::Type), @nospecialize(tt::Type), world::UInt, instances::Vector{Any},
-        min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt}
-    )
-    max_world[] = min(max_world[], Core.Compiler.get_world_counter())
-    lo = Ref{UInt}(typemin(UInt))
-    hi = Ref{UInt}(typemax(UInt))
-    my_methodinstance(mode, ft, tt, world, lo, hi)
-    min_world[] = max(min_world[], lo[])
-    max_world[] = min(max_world[], hi[])
-    interp = primal_interp_world(mode, world)
-    for instance in instances
-        if instance isa Core.MethodInstance
-            bound_by_code!(interp, instance, min_world, max_world)
-        elseif instance isa Core.CodeInstance
-            min_world[] = max(min_world[], instance.min_world)
-            max_world[] = min(max_world[], instance.max_world)
-        end
-    end
-    return nothing
-end
-
 function primal_interp_world(
         @nospecialize(::ReverseMode),
         world::UInt
@@ -180,10 +118,9 @@ function primal_return_type_generator(world::UInt, source, self, @nospecialize(m
         slotnames,
         Core.svec(),
     )
-    mi === nothing && return stub(world, source, :(throw(MethodError(ft, tt, $world))))
+    mi === nothing && return missing_method_code(@__MODULE__, stub, world, source, ft, tt)
 
     result = primal_return_type_world(mode, world, mi)
-    bound_by_primal!(mode, ft, tt, world, Any[mi], min_world, max_world)
     code = Any[Core.Compiler.ReturnNode(result)]
     # create an empty CodeInfo to return the result
     ci = create_fresh_codeinfo(primal_return_type, source, world, slotnames, code)

@@ -43,6 +43,8 @@ import Enzyme:
     create_fresh_codeinfo,
     add_edge!,
     add_method_set_edge!,
+    missing_method_code,
+    lower_generated_body,
     lookup_world,
     bound_worlds!,
     _safe_string,
@@ -9038,7 +9040,7 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
 
     mi = my_methodinstance(Mode == API.DEM_ForwardMode ? Forward : Reverse, ft, primal_tt, world, min_world, max_world)
 
-    mi === nothing && return stub(world, source, :(throw(MethodError($ft, $primal_tt, $world))))
+    mi === nothing && return missing_method_code(@__MODULE__, stub, world, source, ft, primal_tt)
 
     edges = Any[]
     add_edge!(edges, mi)
@@ -9074,8 +9076,6 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
     code = Any[Core.Compiler.ReturnNode(result)]
     ci = create_fresh_codeinfo(thunk, source, world, slotnames, code)
 
-    # So far the edges are the primal and the functions whose code was linked in.
-    bound_by_primal!(Mode == API.DEM_ForwardMode ? Forward : Reverse, ft, primal_tt, world, edges, min_world, max_world)
     add_compilation_edges!(edges, Mode, world, min_world, max_world)
     add_activity_edges!(edges, activity_deps, world, min_world, max_world)
     ci.edges = edges
@@ -9183,9 +9183,26 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
 
     mi = my_methodinstance(Mode == API.DEM_ForwardMode ? Forward : Reverse, ft, primal_tt, world, min_world, max_world)
 
-    mi === nothing && return stub(world, source, :(throw(MethodError($ft, $primal_tt, $world))))
+    mi === nothing && return missing_method_code(@__MODULE__, stub, world, source, ft, primal_tt)
 
     activity_deps = Base.IdSet{Any}()
+
+    # The job compiles later, with the compilation it is linked into, against the rules
+    # that hold here. The activity results that compilation uses are not known here: it
+    # runs in the world of the one it is linked into, and hands that one their dependencies
+    # (`compile_unhooked`).
+    # In a GPU kernel no such compilation is in progress, and the job runs in `world`. So the
+    # job may serve only the worlds that the primal's code holds in. Julia learns them from the
+    # inferred code of `mi`, so infer it here.
+    function depending(ci::Core.CodeInfo)
+        primal_return_type_world(Mode == API.DEM_ForwardMode ? Forward : Reverse, world, mi)
+        edges = Any[mi]
+        add_compilation_edges!(edges, Mode, world, min_world, max_world)
+        add_activity_edges!(edges, activity_deps, world, min_world, max_world)
+        ci.min_world = world
+        ci.edges = edges
+        return bound_worlds!(ci, min_world, max_world)
+    end
 
     target = EnzymeTarget()
     rt2 = if A isa UnionAll
@@ -9200,9 +9217,7 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
         union!(activity_deps, rrt_activity.deps)
         if !(A <: Const) && rrt_activity.state == AnyState
             estr = "Return type `$rrt` not marked Const, but type is guaranteed to be constant"
-            return quote
-                error($estr)
-            end
+            return depending(lower_generated_body(@__MODULE__, stub, world, source, :(error($estr))))
         end
         instantiate_annotation(A, rrt, Width)
     else
@@ -9235,24 +9250,7 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
     deferred_codegen_jobs[id] = job
 
     code = Any[Core.Compiler.ReturnNode(reinterpret(UInt, id))]
-    ci = create_fresh_codeinfo(deferred_id_codegen, source, world, slotnames, code)
-
-    # The job compiles later, with the compilation it is linked into, against the rules
-    # that hold here. The activity results that compilation uses are not known here: it
-    # runs in the world of the one it is linked into, and hands that one their dependencies
-    # (`compile_unhooked`).
-    # In a GPU kernel no such compilation is in progress, and the job runs in `world`. So the
-    # job may serve only the worlds that the primal's code holds in, which inference knows.
-    primal_mode = Mode == API.DEM_ForwardMode ? Forward : Reverse
-    primal_return_type_world(primal_mode, world, mi)
-    edges = Any[mi]
-    bound_by_primal!(primal_mode, ft, primal_tt, world, edges, min_world, max_world)
-    add_compilation_edges!(edges, Mode, world, min_world, max_world)
-    add_activity_edges!(edges, activity_deps, world, min_world, max_world)
-    ci.edges = edges
-    bound_worlds!(ci, min_world, max_world)
-
-    return ci
+    return depending(create_fresh_codeinfo(deferred_id_codegen, source, world, slotnames, code))
 end
 
 # The generated wrapper `deferred_id_codegen` is defined in src/late_generated.jl; see the note there.
