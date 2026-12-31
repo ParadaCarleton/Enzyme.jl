@@ -9150,6 +9150,8 @@ function add_compilation_edges!(edges::Vector{Any}, Mode::API.CDerivativeMode)
             Tuple{typeof(EnzymeRules.inactive_arg), Vararg{Any}},
             Tuple{typeof(EnzymeRules.inactive_kwarg), Vararg{Any}},
             Tuple{typeof(EnzymeRules.noalias), Vararg{Any}},
+            Tuple{typeof(EnzymeRules.has_readonly_rule), Vararg{Any}},
+            Tuple{typeof(EnzymeRules.has_attribute_preserving_rule), Vararg{Any}},
         )
         add_edge!(edges, gen_sig)
     end

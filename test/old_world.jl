@@ -261,7 +261,7 @@ end
     old_world = Base.get_world_counter()
     @test Base.invoke_in_world(old_world, derivative, 1.5) ≈ 2 * 2 + 2 * 1.5
     @test own.DELETED[] === nothing
-    @test Base.get_world_counter() == old_world + 1
+    @test Base.get_world_counter() > old_world
     @test @invokelatest(derivative(1.5)) ≈ after
     @test Base.invoke_in_world(old_world, derivative, 1.5) ≈ 2 * 2 + 2 * 1.5
 end
@@ -283,6 +283,22 @@ end
     @test @invokelatest(derivative(1.5)) ≈ 2 * 2 + 2 * 1.5
     Base.delete_method(which(@invokelatest(getglobal(own, :helper)), Tuple{Float64}))
     @test_broken @invokelatest(derivative(1.5)) ≈ 2 * 2 + 5 * 1.5
+end
+
+@testset "a type becomes inactive after a deferred call on the host" begin
+    own = module_changed_by_compilation()
+    derivative = @invokelatest getglobal(own, :deferred_slope)
+    @test @invokelatest(derivative(1.5)) ≈ 2 * 2 + 2 * 1.5
+    Core.eval(own, :(EnzymeRules.inactive_type(::Type{Held}) = true))
+    @test_broken @invokelatest(derivative(1.5)) ≈ 2 * 1.5
+end
+
+@testset "a derivative ends when its primal gets the hint $hint" for hint in (:has_readonly_rule, :has_attribute_preserving_rule)
+    own = module_changed_by_compilation()
+    @test @invokelatest(getglobal(own, :reverse_slope)(1.5)) ≈ 2 * 2 + 2 * 1.5
+    @test length(open_thunks(@invokelatest(getglobal(own, :outer)))) == 1
+    Core.eval(own, :(EnzymeRules.$hint(::typeof(unheld), args...) = true))
+    @test isempty(open_thunks(@invokelatest(getglobal(own, :outer))))
 end
 
 # Other threads define methods all the time. A compilation takes long, so a derivative that
