@@ -16,6 +16,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Fixed
 
+- `IllegalTypeAnalysisException` for a struct that has a field after an inline union of types without data, or of types wider than the union's alignment, for example `Union{Nothing, Tuple{Int, Int}}` [#PR].
 - Differentiating device code that can throw compiles again with GPU back-ends that report exceptions by throw site, such as CUDA.jl 6.6 and AMDGPU.jl 2.13. It failed with an unsupported call to `gpu_report_exception` [#4154].
 
 
