@@ -1929,3 +1929,54 @@ end
         end
     end
 end
+
+@testset "A write barrier gets its parent in place of a null child" begin
+    LLVM.Context() do ctx
+        T_ref = LLVM.PointerType(Enzyme.Compiler.Tracked)
+        LLVM.@dispose mod = LLVM.Module("null_child") builder = LLVM.IRBuilder() begin
+            fn = LLVM.Function(mod, "store", LLVM.FunctionType(LLVM.VoidType(), [T_ref, T_ref]))
+            parent, child = fn.parameters
+            barrier, FT = Enzyme.Compiler.declare_writebarrier!(mod)
+            LLVM.position!(builder, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
+            LLVM.call!(builder, FT, barrier, [parent, child])
+            LLVM.ret!(builder)
+
+            Enzyme.Compiler.guard_write_barriers!(mod)
+            call = only(inst for inst in LLVM.instructions(LLVM.entry(fn)) if inst isa LLVM.CallInst)
+            guarded = call.arguments[2]
+            @test call.arguments[1] == parent
+            @test guarded isa LLVM.SelectInst
+            @test guarded.operands[2] == parent
+            @test guarded.operands[3] == child
+            @test guarded.operands[1].operands[1] == child
+            @test LLVM.isnull(guarded.operands[1].operands[2])
+            @test LLVM.verify(mod) === nothing
+        end
+    end
+end
+
+collect_twice() = (GC.gc(true); GC.gc(false); nothing)
+EnzymeRules.inactive(::typeof(collect_twice)) = nothing
+
+@noinline positive_square(x) = x > zero(x) ? x^2 : nothing
+
+function sum_positive_cubes(xs)
+    total = zero(eltype(xs))
+    for x in xs
+        collect_twice()
+        square = positive_square(x)
+        square === nothing || (total += square * x)
+    end
+    return total
+end
+
+@testset "A cached null reference survives a collection" begin
+    # A call that returns a union of inline types gives a null reference beside its selector,
+    # and the reverse pass caches that reference.
+    for T in (Float32, Float64), mode in (Reverse, set_abi(Reverse, InlineABI))
+        xs = T[0.5, -1.0, 2.0, 1.5]
+        dxs = zero(xs)
+        autodiff(mode, Const(sum_positive_cubes), Active, Duplicated(xs, dxs))
+        @test dxs ≈ T[0.75, 0.0, 12.0, 6.75]
+    end
+end
