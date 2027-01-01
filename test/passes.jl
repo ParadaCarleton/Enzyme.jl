@@ -2048,28 +2048,6 @@ end
     end
 end
 
-@testset "A write barrier gets its parent in place of a null child" begin
-    LLVM.Context() do ctx
-        T_ref = LLVM.PointerType(Enzyme.Compiler.Tracked)
-        LLVM.@dispose mod = LLVM.Module("null_child") builder = LLVM.IRBuilder() begin
-            fn = LLVM.Function(mod, "store", LLVM.FunctionType(LLVM.VoidType(), [T_ref, T_ref]))
-            parent, child = fn.parameters
-            barrier, FT = Enzyme.Compiler.declare_writebarrier!(mod)
-            LLVM.position!(builder, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
-            LLVM.call!(builder, FT, barrier, [parent, child])
-            LLVM.ret!(builder)
-
-            Enzyme.Compiler.guard_write_barriers!(mod)
-            call = only(inst for inst in LLVM.instructions(LLVM.entry(fn)) if inst isa LLVM.CallInst)
-            guarded = call.arguments[2]
-            @test call.arguments[1] == parent
-            @test guarded isa LLVM.SelectInst
-            @test guarded.operands[2] == parent
-            @test guarded.operands[3] == child
-            @test guarded.operands[1].operands[1] == child
-            @test LLVM.isnull(guarded.operands[1].operands[2])
-            @test LLVM.verify(mod) === nothing
-
 @testset "preserve_safepoint_effects! at runtime functions that allocate" begin
     LLVM.Context() do ctx
         mod = LLVM.Module("allocating_runtime_functions")
@@ -2120,6 +2098,51 @@ end
     end
 end
 
+struct NumberAndArray
+    number::Float64
+    array::Vector{Float64}
+end
+
+# The derivative reads the field of the shadow, then that of the primal. Each read of the
+# number allocates its box, so the first box needs a root during the second read.
+@testset "A boxed field is rooted while the next field is read" begin
+    ir = sprint() do io
+        Enzyme.Compiler.enzyme_code_llvm(
+            io, getproperty, Duplicated, Tuple{Duplicated{NumberAndArray}, Const{Symbol}};
+            mode = Enzyme.API.DEM_ForwardMode, dump_module = true, debuginfo = :none,
+        )
+    end
+    reads = collect(eachmatch(r"(%\S+) = (?:tail )?call [^\n]*@i?jl_f_getfield\(", ir))
+    @test length(reads) == 2
+    between = SubString(ir, first(reads).offset, last(reads).offset)
+    @test occursin(Regex("store ptr[^\n]* \\Q$(first(reads)[1])\\E, ptr[^\n]* %gc_slot_addr"), between)
+end
+
+@testset "A write barrier gets its parent in place of a null child" begin
+    LLVM.Context() do ctx
+        T_ref = LLVM.PointerType(Enzyme.Compiler.Tracked)
+        LLVM.@dispose mod = LLVM.Module("null_child") builder = LLVM.IRBuilder() begin
+            fn = LLVM.Function(mod, "store", LLVM.FunctionType(LLVM.VoidType(), [T_ref, T_ref]))
+            parent, child = fn.parameters
+            barrier, FT = Enzyme.Compiler.declare_writebarrier!(mod)
+            LLVM.position!(builder, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
+            LLVM.call!(builder, FT, barrier, [parent, child])
+            LLVM.ret!(builder)
+
+            Enzyme.Compiler.guard_write_barriers!(mod)
+            call = only(inst for inst in LLVM.instructions(LLVM.entry(fn)) if inst isa LLVM.CallInst)
+            guarded = call.arguments[2]
+            @test call.arguments[1] == parent
+            @test guarded isa LLVM.SelectInst
+            @test guarded.operands[2] == parent
+            @test guarded.operands[3] == child
+            @test guarded.operands[1].operands[1] == child
+            @test LLVM.isnull(guarded.operands[1].operands[2])
+            @test LLVM.verify(mod) === nothing
+        end
+    end
+end
+
 collect_twice() = (GC.gc(true); GC.gc(false); nothing)
 EnzymeRules.inactive(::typeof(collect_twice)) = nothing
 
@@ -2144,23 +2167,4 @@ end
         autodiff(mode, Const(sum_positive_cubes), Active, Duplicated(xs, dxs))
         @test dxs ≈ T[0.75, 0.0, 12.0, 6.75]
     end
-
-struct NumberAndArray
-    number::Float64
-    array::Vector{Float64}
-end
-
-# The derivative reads the field of the shadow, then that of the primal. Each read of the
-# number allocates its box, so the first box needs a root during the second read.
-@testset "A boxed field is rooted while the next field is read" begin
-    ir = sprint() do io
-        Enzyme.Compiler.enzyme_code_llvm(
-            io, getproperty, Duplicated, Tuple{Duplicated{NumberAndArray}, Const{Symbol}};
-            mode = Enzyme.API.DEM_ForwardMode, dump_module = true, debuginfo = :none,
-        )
-    end
-    reads = collect(eachmatch(r"(%\S+) = (?:tail )?call [^\n]*@i?jl_f_getfield\(", ir))
-    @test length(reads) == 2
-    between = SubString(ir, first(reads).offset, last(reads).offset)
-    @test occursin(Regex("store ptr[^\n]* \\Q$(first(reads)[1])\\E, ptr[^\n]* %gc_slot_addr"), between)
 end
