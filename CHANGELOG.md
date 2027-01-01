@@ -16,6 +16,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Fixed
 
+- A segmentation fault after a garbage collection when every caller ignored the references in a returned struct. Enzyme removed the buffer for them, and the caller then rooted uninitialized memory. Julia 1.12 and later are affected [#PR].
 - Differentiating device code that can throw compiles again with GPU back-ends that report exceptions by throw site, such as CUDA.jl 6.6 and AMDGPU.jl 2.13. It failed with an unsupported call to `gpu_report_exception` [#4154].
 
 
