@@ -642,6 +642,7 @@ function preserve_safepoint_effects!(mod::LLVM.Module)::Bool
 end
 
 PreserveSafepointEffectsPass() = ModulePass("preserve_safepoint_effects", preserve_safepoint_effects!)
+GuardWriteBarriersPass() = ModulePass("guard_write_barriers", guard_write_barriers!)
 
 function addJuliaLegalizationPasses!(mpm::LLVM.PassManager, lower_intrinsics::Bool = true)
     return if lower_intrinsics
@@ -656,6 +657,7 @@ function addJuliaLegalizationPasses!(mpm::LLVM.PassManager, lower_intrinsics::Bo
         add!(mpm, VerifierPass())
         add!(mpm, RemoveNIPass())
         add!(mpm, PreserveSafepointEffectsPass())
+        add!(mpm, GuardWriteBarriersPass())
         add!(mpm, FunctionPassManager()) do fpm
             if RETURN_ROOTS_ATTRIBUTE
                 add!(fpm, MarkReturnRootsPass())
@@ -797,7 +799,6 @@ end
 
 function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, machine::Bool = true; callconv::Bool = true, tti = nothing)
     modern_write_barriers!(mod)
-    guard_write_barriers!(mod)
     define_ntuple_type!(mod)
     if callconv
         fixup_callconv!(mod, tm, tti)
@@ -830,6 +831,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, RestoreAllocaType())
         register!(pb, MarkReturnRootsPass())
         register!(pb, PreserveSafepointEffectsPass())
+        register!(pb, GuardWriteBarriersPass())
         register!(pb, RemoveAlwaysInlineRootsPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
