@@ -2115,21 +2115,22 @@ end
     reads = collect(eachmatch(r"(%\S+) = (?:tail )?call [^\n]*@i?jl_f_getfield\(", ir))
     @test length(reads) == 2
     between = SubString(ir, first(reads).offset, last(reads).offset)
-    @test occursin(Regex("store ptr[^\n]* \\Q$(first(reads)[1])\\E, ptr[^\n]* %gc_slot_addr"), between)
+    @test occursin(Regex("store [^\n]* \\Q$(first(reads)[1])\\E, [^\n]* %gc_slot_addr"), between)
 end
 
 @testset "A write barrier gets its parent in place of a null child" begin
     LLVM.Context() do ctx
-        T_ref = LLVM.PointerType(Enzyme.Compiler.Tracked)
+        T_ref = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Enzyme.Compiler.Tracked)
         LLVM.@dispose mod = LLVM.Module("null_child") builder = LLVM.IRBuilder() begin
             fn = LLVM.Function(mod, "store", LLVM.FunctionType(LLVM.VoidType(), [T_ref, T_ref]))
             parent, child = fn.parameters
             barrier, FT = Enzyme.Compiler.declare_writebarrier!(mod)
             LLVM.position!(builder, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
-            LLVM.call!(builder, FT, barrier, [parent, child])
+            object = LLVM.GlobalVariable(mod, LLVM.StructType(LLVM.LLVMType[]), "object", Enzyme.Compiler.Tracked)
+            LLVM.call!(builder, FT, barrier, [parent, child, LLVM.null(T_ref), object])
             LLVM.ret!(builder)
 
-            Enzyme.Compiler.guard_write_barriers!(mod)
+            @test Enzyme.Compiler.guard_write_barriers!(mod)
             call = only(inst for inst in LLVM.instructions(LLVM.entry(fn)) if inst isa LLVM.CallInst)
             guarded = call.arguments[2]
             @test call.arguments[1] == parent
@@ -2138,6 +2139,8 @@ end
             @test guarded.operands[3] == child
             @test guarded.operands[1].operands[1] == child
             @test LLVM.isnull(guarded.operands[1].operands[2])
+            @test call.arguments[3] == parent
+            @test call.arguments[4] == object
             @test LLVM.verify(mod) === nothing
         end
     end

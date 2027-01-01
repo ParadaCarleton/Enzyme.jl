@@ -1046,6 +1046,7 @@ whose derivatives, are all finite.
 It applies to derivatives compiled after the call.
 """
 function fast_math!(val)
+    ensure_init!()
     ptr = cglobal((:EnzymeFastMath, libEnzyme))
     return EnzymeSetCLBool(ptr, val)
 end

@@ -206,15 +206,17 @@ function modern_write_barriers!(mod::LLVM.Module)
 end
 
 """
-    guard_write_barriers!(mod)
+    guard_write_barriers!(mod::LLVM.Module) -> Bool
 
-Substitute the parent for each null child operand before Julia lowers write barriers.
-Enzyme can cache a null reference beside the selector of an inline union return.
-The substitution lets the collector read a valid object header when it checks the barrier.
+Give each write barrier its parent in place of a null child. The collector reads the header of
+the child, and Enzyme can cache a null reference beside the selector of an inline union.
+
+`AllocOptPass` keeps an allocation that such a `select` uses, so run this after it.
 """
-function guard_write_barriers!(mod::LLVM.Module)::Nothing
-    haskey(mod.functions, WRITE_BARRIER) || return
+function guard_write_barriers!(mod::LLVM.Module)::Bool
+    haskey(mod.functions, WRITE_BARRIER) || return false
     wb = mod.functions[WRITE_BARRIER]
+    changed = false
     LLVM.@dispose builder = LLVM.IRBuilder() begin
         for use in wb.uses
             barrier = use.user
@@ -224,12 +226,19 @@ function guard_write_barriers!(mod::LLVM.Module)::Nothing
             parent = arguments[1]
             for index in 2:length(arguments)
                 child = arguments[index]
-                missing_child = icmp!(builder, LLVM.API.LLVMIntEQ, child, LLVM.null(child.value_type))
-                arguments[index] = select!(builder, missing_child, parent, child)
+                arguments[index] = if !isa(child, LLVM.Constant)
+                    missing_child = icmp!(builder, LLVM.API.LLVMIntEQ, child, LLVM.null(child.value_type))
+                    select!(builder, missing_child, parent, child)
+                elseif LLVM.isnull(child)
+                    parent
+                else
+                    continue
+                end
+                changed = true
             end
         end
     end
-    return
+    return changed
 end
 declare_apply_generic!(mod::LLVM.Module) =
     get_function!(mod, "ijl_apply_generic") do
