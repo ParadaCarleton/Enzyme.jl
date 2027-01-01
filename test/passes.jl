@@ -2115,19 +2115,25 @@ end
     reads = collect(eachmatch(r"(%\S+) = (?:tail )?call [^\n]*@i?jl_f_getfield\(", ir))
     @test length(reads) == 2
     between = SubString(ir, first(reads).offset, last(reads).offset)
-    @test occursin(Regex("store [^\n]* \\Q$(first(reads)[1])\\E, [^\n]* %gc_slot_addr"), between)
+    stores = eachmatch(Regex("store [^\n]* \\Q$(first(reads)[1])\\E, \\S+ (?:addrspace\\S+ )?(%[^\\s,]+)"), between)
+    @test any(stores) do store
+        slot = store[1]
+        startswith(slot, "%gc_slot_addr") || occursin(Regex("\\Q$slot\\E = getelementptr [^\n]*%gcframe"), ir)
+    end
 end
 
 @testset "A write barrier gets its parent in place of a null child" begin
     LLVM.Context() do ctx
         T_ref = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Enzyme.Compiler.Tracked)
         LLVM.@dispose mod = LLVM.Module("null_child") builder = LLVM.IRBuilder() begin
-            fn = LLVM.Function(mod, "store", LLVM.FunctionType(LLVM.VoidType(), [T_ref, T_ref]))
-            parent, child = fn.parameters
+            # With typed pointers a child can point to another type than its parent.
+            T_slots = LLVM.PointerType(T_ref, Enzyme.Compiler.Tracked)
+            fn = LLVM.Function(mod, "store", LLVM.FunctionType(LLVM.VoidType(), [T_ref, T_ref, T_slots]))
+            parent, child, slots = fn.parameters
             barrier, FT = Enzyme.Compiler.declare_writebarrier!(mod)
             LLVM.position!(builder, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
             object = LLVM.GlobalVariable(mod, LLVM.StructType(LLVM.LLVMType[]), "object", Enzyme.Compiler.Tracked)
-            LLVM.call!(builder, FT, barrier, [parent, child, LLVM.null(T_ref), object])
+            LLVM.call!(builder, FT, barrier, [parent, child, LLVM.null(T_ref), object, slots])
             LLVM.ret!(builder)
 
             @test Enzyme.Compiler.guard_write_barriers!(mod)
@@ -2141,6 +2147,7 @@ end
             @test LLVM.isnull(guarded.operands[1].operands[2])
             @test call.arguments[3] == parent
             @test call.arguments[4] == object
+            @test call.arguments[5] isa LLVM.SelectInst
             @test LLVM.verify(mod) === nothing
         end
     end
