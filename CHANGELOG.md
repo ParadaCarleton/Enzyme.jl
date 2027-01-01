@@ -20,6 +20,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 - A segmentation fault in reverse mode after a garbage collection, when the function calls one that returns a union of inline types. The write barrier of the cached null reference read the header of its child [#PR].
 - A segmentation fault after a garbage collection when every caller ignored the references in a returned struct. Enzyme removed the buffer for them, and the caller then rooted uninitialized memory. Julia 1.12 and later are affected [#PR].
 - A crash or a wrong derivative after a garbage collection during a dynamic `getfield`. The box of the shadow's field had no root while the field of the primal was read [#PR].
+- `IllegalTypeAnalysisException` for a struct that has a field after an inline union of types without data, or of types wider than the union's alignment, for example `Union{Nothing, Tuple{Int, Int}}` [#PR].
 - Differentiating device code that can throw compiles again with GPU back-ends that report exceptions by throw site, such as CUDA.jl 6.6 and AMDGPU.jl 2.13. It failed with an unsupported call to `gpu_report_exception` [#4154].
 
 
