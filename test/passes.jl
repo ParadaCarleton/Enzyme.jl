@@ -138,6 +138,133 @@ end
     end
 end
 
+if VERSION >= v"1.12"
+    @testset "Keep unused roots of split returns" begin
+        for union_return in (false, true), constant_roots in (false, true)
+            LLVM.Context() do _
+                buffer_type = union_return ? "[8 x i8]" : "{ i8, {} addrspace(10)* }"
+                buffer_attr = union_return ? "\"enzymejl_sret_union_bytes\"=\"8\"" : "sret($buffer_type)"
+                return_type = union_return ? "{ {} addrspace(10)*, i8 }" : "void"
+                return_inst = union_return ? "ret $return_type { {} addrspace(10)* null, i8 1 }" : "ret void"
+                call_result = union_return ? "%result = " : ""
+                selector = union_return ? "%selector = extractvalue $return_type %result, 1" : ""
+                ret_value = union_return ? "%selector" : "0"
+                global_roots = constant_roots ? "@roots = internal global [1 x {} addrspace(10)*] zeroinitializer" : ""
+                local_roots = constant_roots ? "" : "%roots = alloca [1 x {} addrspace(10)*]"
+                roots_argument = constant_roots ? "@roots" : "%roots"
+                ir = """
+                $global_roots
+                define internal $return_type @split($buffer_type* $buffer_attr %data, [1 x {} addrspace(10)*]* "enzymejl_returnRoots"="1" %roots, i8 %unused) {
+                    %payload = getelementptr $buffer_type, $buffer_type* %data, i32 0, i32 0
+                    store i8 42, i8* %payload
+                    %root = getelementptr [1 x {} addrspace(10)*], [1 x {} addrspace(10)*]* %roots, i32 0, i32 0
+                    store {} addrspace(10)* null, {} addrspace(10)** %root
+                    $return_inst
+                }
+                define i8 @caller() {
+                    %data = alloca $buffer_type
+                    $local_roots
+                    $(call_result)call $return_type @split($buffer_type* $buffer_attr %data, [1 x {} addrspace(10)*]* "enzymejl_returnRoots"="1" $roots_argument, i8 3)
+                    $selector
+                    %payload = getelementptr $buffer_type, $buffer_type* %data, i32 0, i32 0
+                    %loaded = load i8, i8* %payload
+                    %sum = add i8 %loaded, $ret_value
+                    ret i8 %sum
+                }
+                """
+                LLVM.@dispose mod = parse(LLVM.Module, ir) begin
+                    callee = mod.functions["split"]
+                    @test Enzyme.Compiler.needs_split_return_roots(callee, Int32(2))
+                    @test !Enzyme.Compiler.needs_split_return_roots(callee, Int32(3))
+                    push!(callee.parameter_attributes[2], Enzyme.Compiler.nocapture_attr())
+                    Enzyme.Compiler.propagate_returned!(mod)
+                    LLVM.verify(mod)
+                    callee = mod.functions["split"]
+                    @test length(callee.parameters) == 2
+                    @test length(callee.parameters) >= 2 && haskey(callee.parameter_attributes[2], "enzymejl_returnRoots")
+                end
+            end
+        end
+    end
+
+    @testset "Recognize nonadjacent return roots" begin
+        LLVM.Context() do _
+            ir = """
+            define void @inspect({ i8, {} addrspace(10)* }* sret({ i8, {} addrspace(10)* }) %data, i8 %separator, {} addrspace(10)** "enzymejl_returnRoots"="1" %roots, {} addrspace(10)** "enzymejl_returnRoots_v"="1" %unused) {
+                %root = load {} addrspace(10)*, {} addrspace(10)** %roots
+                ret void
+            }
+            """
+            LLVM.@dispose mod = parse(LLVM.Module, ir) begin
+                callee = mod.functions["inspect"]
+                @test Enzyme.Compiler.needs_split_return_roots(callee, 3)
+                @test Enzyme.Compiler.needs_split_return_roots(callee, 4)
+            end
+        end
+    end
+
+    @testset "Unused return roots stay in Julia's convention alone" begin
+        LLVM.Context() do _
+            tracked_pointer = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Enzyme.Compiler.Tracked)
+            shadow_type = LLVM.StructType(LLVM.LLVMType[LLVM.Int8Type(), tracked_pointer])
+            shadow_type_address = UInt(Base.unsafe_convert(LLVM.API.LLVMTypeRef, shadow_type))
+            ir = """
+            define void @julia({ i8, {} addrspace(10)* }* sret({ i8, {} addrspace(10)* }) %data, {} addrspace(10)** "enzymejl_returnRoots"="1" %roots) {
+                ret void
+            }
+            define internal i8 @reverse({ i8, {} addrspace(10)* }* "enzyme_sret"="$shadow_type_address" %shadow, [1 x {} addrspace(10)*]* "enzymejl_returnRoots"="1" %roots) {
+                %scalar = getelementptr { i8, {} addrspace(10)* }, { i8, {} addrspace(10)* }* %shadow, i32 0, i32 0
+                %gradient = load i8, i8* %scalar
+                ret i8 %gradient
+            }
+            define i8 @reverse_caller({ i8, {} addrspace(10)* }* %shadow) {
+                %gradient = call i8 @reverse({ i8, {} addrspace(10)* }* %shadow, [1 x {} addrspace(10)*]* undef)
+                ret i8 %gradient
+            }
+            """
+            LLVM.@dispose mod = parse(LLVM.Module, ir) begin
+                @test Enzyme.Compiler.needs_split_return_roots(mod.functions["julia"], 2)
+                reverse_fn = mod.functions["reverse"]
+                @test Enzyme.sret_ty(reverse_fn, 1) == shadow_type
+                @test !Enzyme.Compiler.needs_split_return_roots(reverse_fn, 2)
+                Enzyme.Compiler.propagate_returned!(mod)
+                LLVM.verify(mod)
+                @test length(mod.functions["reverse"].parameters) == 1
+            end
+        end
+    end
+
+    # Roots without their buffer would be as wrong as a buffer without its roots.
+    @testset "Remove the buffer and the roots of an ignored return together" begin
+        LLVM.Context() do _
+            ir = """
+            define internal void @split({ i8, {} addrspace(10)* }* sret({ i8, {} addrspace(10)* }) %data, [1 x {} addrspace(10)*]* "enzymejl_returnRoots"="1" %roots, i8* %out) noinline {
+                %payload = getelementptr { i8, {} addrspace(10)* }, { i8, {} addrspace(10)* }* %data, i32 0, i32 0
+                store i8 42, i8* %payload
+                %root = getelementptr [1 x {} addrspace(10)*], [1 x {} addrspace(10)*]* %roots, i32 0, i32 0
+                store {} addrspace(10)* null, {} addrspace(10)** %root
+                store i8 7, i8* %out
+                ret void
+            }
+            define void @caller(i8* %out) {
+                %data = alloca { i8, {} addrspace(10)* }
+                %roots = alloca [1 x {} addrspace(10)*]
+                call void @split({ i8, {} addrspace(10)* }* sret({ i8, {} addrspace(10)* }) %data, [1 x {} addrspace(10)*]* "enzymejl_returnRoots"="1" %roots, i8* %out)
+                ret void
+            }
+            """
+            LLVM.@dispose mod = parse(LLVM.Module, ir) begin
+                for index in 1:2
+                    push!(mod.functions["split"].parameter_attributes[index], Enzyme.Compiler.nocapture_attr())
+                end
+                Enzyme.Compiler.propagate_returned!(mod)
+                LLVM.verify(mod)
+                @test length(mod.functions["split"].parameters) == 1
+            end
+        end
+    end
+end
+
 @testset "Recursively dead function removal" begin
     @test @filecheck begin
         # Both the recursive function and its callee are dead and must be removed.
@@ -1602,28 +1729,19 @@ end
         @test !Enzyme.Compiler.preserve_safepoint_effects!(mod)
         LLVM.verify(mod)
 
+        # Each may collect, and a collection reads the roots on the stacks of all callers.
         for obj in (leaf, caller, caller_call, argmem_fn, writeonly_fn)
             eff = LLVM.MemoryEffects(obj.memory_effects)
             @test eff[:inaccessiblemem] == :readwrite
+            @test eff[:other] in (:read, :readwrite)
         end
 
         if LLVM.version() >= v"16"
-            @test LLVM.MemoryEffects(leaf.memory_effects) ==
-                LLVM.MemoryEffects(:read; inaccessiblemem = :readwrite)
-            @test LLVM.MemoryEffects(caller.memory_effects) ==
-                LLVM.MemoryEffects(inaccessiblemem = :readwrite)
-            @test LLVM.MemoryEffects(argmem_fn.memory_effects) ==
-                LLVM.MemoryEffects(argmem = :readwrite, inaccessiblemem = :readwrite)
-            @test LLVM.MemoryEffects(writeonly_fn.memory_effects) ==
-                LLVM.MemoryEffects(:write; inaccessiblemem = :readwrite)
-        else
-            @test LLVM.MemoryEffects(leaf.memory_effects) == LLVM.MemoryEffects(:readwrite)
-            @test LLVM.MemoryEffects(caller.memory_effects) ==
-                LLVM.MemoryEffects(inaccessiblemem = :readwrite)
-            @test LLVM.MemoryEffects(argmem_fn.memory_effects) ==
-                LLVM.MemoryEffects(argmem = :readwrite, inaccessiblemem = :readwrite)
-            @test LLVM.MemoryEffects(writeonly_fn.memory_effects) ==
-                LLVM.MemoryEffects(:readwrite)
+            collecting = LLVM.MemoryEffects(:read; inaccessiblemem = :readwrite)
+            @test LLVM.MemoryEffects(leaf.memory_effects) == collecting
+            @test LLVM.MemoryEffects(caller.memory_effects) == collecting
+            @test LLVM.MemoryEffects(argmem_fn.memory_effects) == collecting | LLVM.MemoryEffects(argmem = :readwrite)
+            @test LLVM.MemoryEffects(writeonly_fn.memory_effects) == LLVM.MemoryEffects(:readwrite)
         end
 
         @test LLVM.MemoryEffects(pure_fn.memory_effects) == LLVM.MemoryEffects(:none)
@@ -1928,5 +2046,136 @@ end
             @check "unreachable"
             string(mod.functions["loop_header_cut"])
         end
+    end
+end
+
+@testset "A write barrier gets its parent in place of a null child" begin
+    LLVM.Context() do ctx
+        T_ref = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Enzyme.Compiler.Tracked)
+        LLVM.@dispose mod = LLVM.Module("null_child") builder = LLVM.IRBuilder() begin
+            # With typed pointers a child can point to another type than its parent.
+            T_slots = LLVM.PointerType(T_ref, Enzyme.Compiler.Tracked)
+            fn = LLVM.Function(mod, "store", LLVM.FunctionType(LLVM.VoidType(), [T_ref, T_ref, T_slots]))
+            parent, child, slots = fn.parameters
+            barrier, FT = Enzyme.Compiler.declare_writebarrier!(mod)
+            LLVM.position!(builder, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
+            object = LLVM.GlobalVariable(mod, LLVM.StructType(LLVM.LLVMType[]), "object", Enzyme.Compiler.Tracked)
+            LLVM.call!(builder, FT, barrier, [parent, child, LLVM.null(T_ref), object, slots])
+            LLVM.ret!(builder)
+
+            @test Enzyme.Compiler.guard_write_barriers!(mod)
+            call = only(inst for inst in LLVM.instructions(LLVM.entry(fn)) if inst isa LLVM.CallInst)
+            guarded = call.arguments[2]
+            @test call.arguments[1] == parent
+            @test guarded isa LLVM.SelectInst
+            @test guarded.operands[2] == parent
+            @test guarded.operands[3] == child
+            @test guarded.operands[1].operands[1] == child
+            @test LLVM.isnull(guarded.operands[1].operands[2])
+            @test call.arguments[3] == parent
+            @test call.arguments[4] == object
+            @test call.arguments[5] isa LLVM.SelectInst
+            @test LLVM.verify(mod) === nothing
+        end
+    end
+end
+
+collect_twice() = (GC.gc(true); GC.gc(false); nothing)
+EnzymeRules.inactive(::typeof(collect_twice)) = nothing
+
+@noinline positive_square(x) = x > zero(x) ? x^2 : nothing
+
+function sum_positive_cubes(xs)
+    total = zero(eltype(xs))
+    for x in xs
+        collect_twice()
+        square = positive_square(x)
+        square === nothing || (total += square * x)
+    end
+    return total
+end
+
+@testset "A cached null reference survives a collection" begin
+    # A call that returns a union of inline types gives a null reference beside its selector,
+    # and the reverse pass caches that reference.
+    for T in (Float32, Float64), mode in (Reverse, set_abi(Reverse, InlineABI))
+        xs = T[0.5, -1.0, 2.0, 1.5]
+        dxs = zero(xs)
+        autodiff(mode, Const(sum_positive_cubes), Active, Duplicated(xs, dxs))
+        @test dxs ≈ T[0.75, 0.0, 12.0, 6.75]
+    end
+end
+
+@testset "preserve_safepoint_effects! at runtime functions that allocate" begin
+    LLVM.Context() do ctx
+        mod = LLVM.Module("allocating_runtime_functions")
+        T_obj = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), 10)
+        T_args = LLVM.PointerType(T_obj)
+        T_i32 = LLVM.Int32Type()
+        builtin_ft = LLVM.FunctionType(T_obj, [T_obj, T_args, T_i32])
+        getfield_fn = LLVM.Function(mod, "jl_f_getfield", builtin_ft)
+        sizeof_fn = LLVM.Function(mod, "jl_f_sizeof", builtin_ft)
+        field_fn_ft = LLVM.FunctionType(T_obj, [T_obj, T_i32])
+        field_fn = LLVM.Function(mod, "ijl_get_nth_field_checked", field_fn_ft)
+        # A call into a library has a name of its own and carries the known name as an attribute.
+        library_fn = LLVM.Function(mod, "ejlstr\$jl_types_equal\$libjulia", field_fn_ft)
+        push!(library_fn.function_attributes, LLVM.StringAttribute("enzyme_math", "jl_types_equal"))
+        for fn in (getfield_fn, sizeof_fn, field_fn, library_fn)
+            fn.memory_effects = LLVM.MemoryEffects(argmem = :read)
+        end
+        trampoline_ft = LLVM.FunctionType(T_obj, [LLVM.value_type(getfield_fn)]; vararg = true)
+        trampoline = LLVM.Function(mod, "julia.call", trampoline_ft)
+
+        caller = LLVM.Function(mod, "reads_a_field", LLVM.FunctionType(T_obj, [T_obj]))
+        caller.memory_effects = LLVM.MemoryEffects(argmem = :read)
+        object = first(caller.parameters)
+        field_call, size_call, direct_call, library_call = LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(caller, "top")))
+            by_name = LLVM.call!(B, trampoline_ft, trampoline, [getfield_fn, object])
+            size = LLVM.call!(B, trampoline_ft, trampoline, [sizeof_fn, object])
+            by_index = LLVM.call!(B, field_fn_ft, field_fn, [object, LLVM.ConstantInt(T_i32, 0)])
+            by_library = LLVM.call!(B, field_fn_ft, library_fn, [object, LLVM.ConstantInt(T_i32, 0)])
+            LLVM.ret!(B, by_index)
+            by_name, size, by_index, by_library
+        end
+        for call in (field_call, size_call, direct_call, library_call)
+            call.memory_effects = LLVM.MemoryEffects(argmem = :read)
+        end
+
+        @test Enzyme.Compiler.preserve_safepoint_effects!(mod)
+        @test !Enzyme.Compiler.preserve_safepoint_effects!(mod)
+        LLVM.verify(mod)
+        for obj in (getfield_fn, field_fn, library_fn, field_call, direct_call, library_call, caller)
+            eff = LLVM.MemoryEffects(obj.memory_effects)
+            @test eff[:inaccessiblemem] == :readwrite
+            @test eff[:other] in (:read, :readwrite)
+        end
+        for obj in (sizeof_fn, size_call)
+            @test LLVM.MemoryEffects(obj.memory_effects) == LLVM.MemoryEffects(argmem = :read)
+        end
+    end
+end
+
+struct NumberAndArray
+    number::Float64
+    array::Vector{Float64}
+end
+
+# The derivative reads the field of the shadow, then that of the primal. Each read of the
+# number allocates its box, so the first box needs a root during the second read.
+@testset "A boxed field is rooted while the next field is read" begin
+    ir = sprint() do io
+        Enzyme.Compiler.enzyme_code_llvm(
+            io, getproperty, Duplicated, Tuple{Duplicated{NumberAndArray}, Const{Symbol}};
+            mode = Enzyme.API.DEM_ForwardMode, dump_module = true, debuginfo = :none,
+        )
+    end
+    reads = collect(eachmatch(r"(%\S+) = (?:tail )?call [^\n]*@i?jl_f_getfield\(", ir))
+    @test length(reads) == 2
+    between = SubString(ir, first(reads).offset, last(reads).offset)
+    stores = eachmatch(Regex("store [^\n]* \\Q$(first(reads)[1])\\E, \\S+ (?:addrspace\\S+ )?(%[^\\s,]+)"), between)
+    @test any(stores) do store
+        slot = store[1]
+        startswith(slot, "%gc_slot_addr") || occursin(Regex("\\Q$slot\\E = getelementptr [^\n]*%gcframe"), ir)
     end
 end

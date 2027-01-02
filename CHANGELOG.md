@@ -11,11 +11,16 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Changed
 
+- The instructions that Enzyme adds to a derivative no longer carry LLVM's `fast` flags by default. The flags promise that no number is infinite or NaN, so LLVM dropped comparisons such as `x == -Inf` from the reverse pass and the derivative was wrong without an error. `Enzyme.API.fast_math!(true)` turns them on. Without them LLVM no longer vectorizes a sum into a scalar in the reverse pass, and a product `0 * Inf` in a derivative stays NaN [#4506].
 - On Julia 1.13.6 and later 1.13 releases, a derivative that Julia compiles into an image (a package image, or a program compiled by `juliac`) no longer stores the Julia values it refers to into globals each time it is called: Julia binds them to the code when it compiles it, and the thunk of the derivative no longer holds them. A program compiled with `--trim` is smaller, since its image no longer holds the LLVM IR of its derivatives. A thunk from `autodiff_thunk` that a package creates while it precompiles has to be called there as well: called first by a process that loads the package image, it throws an error that says so.
 - Forward mode with runtime activity now uses the native BLAS derivatives from Enzyme_jll, as forward mode without runtime activity already does. Enzyme no longer replaces these calls with the fallback implementations in this mode [#4292].
 
 ### Fixed
 
+- A segmentation fault in reverse mode after a garbage collection, when the function calls one that returns a union of inline types. The write barrier of the cached null reference read the header of its child [#4503].
+- A segmentation fault after a garbage collection when every caller ignored the references in a returned struct. Enzyme removed the buffer for them, and the caller then rooted uninitialized memory. Julia 1.12 and later are affected [#4504].
+- A crash or a wrong derivative after a garbage collection during a dynamic `getfield`. The box of the shadow's field had no root while the field of the primal was read [#4505].
+- `IllegalTypeAnalysisException` for a struct that has a field after an inline union of types without data, or of types wider than the union's alignment, for example `Union{Nothing, Tuple{Int, Int}}` [#4507].
 - Differentiating device code that can throw compiles again with GPU back-ends that report exceptions by throw site, such as CUDA.jl 6.6 and AMDGPU.jl 2.13. It failed with an unsupported call to `gpu_report_exception` [#4154].
 
 
@@ -196,3 +201,8 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4283]: https://github.com/EnzymeAD/Enzyme.jl/issues/4283
 [#4285]: https://github.com/EnzymeAD/Enzyme.jl/issues/4285
 [#4292]: https://github.com/EnzymeAD/Enzyme.jl/issues/4292
+[#4503]: https://github.com/EnzymeAD/Enzyme.jl/issues/4503
+[#4504]: https://github.com/EnzymeAD/Enzyme.jl/issues/4504
+[#4505]: https://github.com/EnzymeAD/Enzyme.jl/issues/4505
+[#4506]: https://github.com/EnzymeAD/Enzyme.jl/issues/4506
+[#4507]: https://github.com/EnzymeAD/Enzyme.jl/issues/4507
